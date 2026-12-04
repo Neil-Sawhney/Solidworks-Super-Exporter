@@ -88,6 +88,8 @@ Public gBatchModelMode As Long       ' MODE_CONFIGS / MODE_BODIES / MODE_CFGBODI
 Public gCfgFilter As String          ' batch / display states: only configs containing this ("" = all)
 Public gCfgFilterCase As Boolean
 Public gDsAllCfgs As Boolean           ' display states: all configurations (True) or active only (False)
+Public gDsFolders As Boolean           ' display states: put each state's files in <output>\<state name>\
+Public gDsFoldersIni As Boolean        ' saved choice for gDsFolders ([OPTIONS] DisplayStateFolders in the ini)
 Public gCancel As Boolean
 Public gFormLoaded As Boolean
 
@@ -138,6 +140,7 @@ End Function
 Public Sub LoadFormats(Optional ByVal notAMacro As Boolean)
     Dim iniPath As String, ts As Object, ln As String, section As String
     gFormatCount = 0
+    gDsFoldersIni = False
     ReDim gFormats(0 To 31)
     On Error GoTo Fallback
     iniPath = MacroFolder() & "\SWExporter.ini"
@@ -151,6 +154,8 @@ Public Sub LoadFormats(Optional ByVal notAMacro As Boolean)
                 section = UCase$(Trim$(Replace(Replace(ln, "[", ""), "]", "")))
             ElseIf section = "MODEL" Or section = "DRAWING" Then
                 ParseIniLine section, ln
+            ElseIf section = "OPTIONS" Then
+                ParseIniOption ln
             End If
         Loop
         ts.Close
@@ -171,6 +176,81 @@ Private Sub ParseIniLine(ByVal section As String, ByVal ln As String)
     If UBound(parts) >= 3 Then onOff = UCase$(parts(3))
     If flg = "" Then flg = IIf(section = "MODEL", "MESH", "MULTI")
     AddFormat parts(0), LCase$(parts(1)), section, flg, (onOff = "ON")
+End Sub
+
+' [OPTIONS] lines:  Name = ON|OFF   (form choices that are remembered between runs)
+Private Sub ParseIniOption(ByVal ln As String)
+    Dim k As Long, nm As String, v As String
+    k = InStr(ln, "=")
+    If k = 0 Then Exit Sub
+    nm = UCase$(Trim$(Left$(ln, k - 1)))
+    v = UCase$(Trim$(Replace(Mid$(ln, k + 1), """", "")))
+    Select Case nm
+        Case "DISPLAYSTATEFOLDERS": gDsFoldersIni = (v = "ON" Or v = "1" Or v = "TRUE" Or v = "YES")
+    End Select
+End Sub
+
+' Writes "Name = ON|OFF" into the [OPTIONS] section of SWExporter.ini, keeping every other line.
+' Adds the line (and the section) when missing. Failures are ignored: the choice just isn't remembered.
+Public Sub SaveIniOption(ByVal optName As String, ByVal optOn As Boolean)
+    Dim iniPath As String, ts As Object, txt As String, lines() As String, i As Long
+    Dim section As String, ln As String, k As Long, found As Boolean, optLine As String
+    Dim optStart As Long, optEnd As Long, out As String
+    On Error GoTo Done
+    iniPath = MacroFolder() & "\SWExporter.ini"
+    If iniPath = "\SWExporter.ini" Then Exit Sub
+    optLine = optName & " = " & IIf(optOn, "ON", "OFF")
+    If FS().FileExists(iniPath) Then
+        Set ts = FS().OpenTextFile(iniPath, 1)
+        If Not ts.AtEndOfStream Then txt = ts.ReadAll
+        ts.Close
+    End If
+    txt = Replace(Replace(txt, vbCrLf, vbLf), vbCr, vbLf)
+    Do While Right$(txt, 1) = vbLf
+        txt = Left$(txt, Len(txt) - 1)
+    Loop
+    If txt = "" Then
+        out = "[OPTIONS]" & vbCrLf & optLine & vbCrLf
+    Else
+        lines = Split(txt, vbLf)
+        optStart = -1: optEnd = -1
+        For i = 0 To UBound(lines)
+            ln = Trim$(Replace(lines(i), vbTab, " "))
+            If Left$(ln, 1) = "[" Then
+                section = UCase$(Trim$(Replace(Replace(ln, "[", ""), "]", "")))
+                If section = "OPTIONS" Then optStart = i
+            ElseIf section = "OPTIONS" Then
+                If ln <> "" And Left$(ln, 1) <> ";" And Left$(ln, 1) <> "'" Then
+                    optEnd = i
+                    k = InStr(ln, "=")
+                    If k > 0 Then
+                        If StrComp(Trim$(Left$(ln, k - 1)), optName, vbTextCompare) = 0 Then
+                            lines(i) = optLine
+                            found = True
+                        End If
+                    End If
+                End If
+            End If
+        Next i
+        If Not found Then
+            If optStart < 0 Then
+                txt = Join(lines, vbLf) & vbLf & vbLf & "[OPTIONS]" & vbLf & optLine
+                lines = Split(txt, vbLf)
+            Else
+                If optEnd < optStart Then optEnd = optStart
+                ReDim Preserve lines(0 To UBound(lines) + 1)
+                For i = UBound(lines) To optEnd + 2 Step -1
+                    lines(i) = lines(i - 1)
+                Next i
+                lines(optEnd + 1) = optLine
+            End If
+        End If
+        out = Join(lines, vbCrLf) & vbCrLf
+    End If
+    Set ts = FS().CreateTextFile(iniPath, True, False)
+    ts.Write out
+    ts.Close
+Done:
 End Sub
 
 Private Sub AddFormat(ByVal pLabel As String, ByVal pExt As String, ByVal pKind As String, _
@@ -2152,6 +2232,11 @@ Private Function OutputDir(src As SldWorks.ModelDoc2) As String
         Case Else
             d = base
     End Select
+    If gDsFolders And mDispState <> "" Then
+        ' Display states with "Folder per display state": <output>\<state>\ (the log stays in <output>)
+        If mFirstOutDir = "" Then mFirstOutDir = d
+        d = d & "\" & DsFolderName(mDispState)
+    End If
     If Not gDryRun Then
         If Not EnsureFolder(d) Then
             AddLog DocKey(src), "", "", "", "", d, "FAILED: could not create output folder", 0, 0
@@ -2201,6 +2286,38 @@ Private Function GetRevision(m As SldWorks.ModelDoc2, ByVal cfgName As String) A
         If Not cpm Is Nothing Then cpm.Get4 CStr(nm), False, v, r
         If r <> "" Then GetRevision = r: Exit Function
     Next nm
+End Function
+
+' Folder name for a display state: drops < > : " / \ | ? * and control characters,
+' trailing dots and spaces (Windows can't keep those) and leading spaces.
+Public Function DsFolderName(ByVal s As String) As String
+    Dim bad As Variant, k As Long
+    bad = Array("<", ">", ":", """", "/", "\", "|", "?", "*")
+    For k = LBound(bad) To UBound(bad)
+        s = Replace(s, bad(k), "")
+    Next k
+    For k = 0 To 31
+        s = Replace(s, Chr$(k), "")
+    Next k
+    s = LTrim$(s)
+    Do While Len(s) > 0
+        If Right$(s, 1) <> "." And Right$(s, 1) <> " " Then Exit Do
+        s = Left$(s, Len(s) - 1)
+    Loop
+    If Len(s) > 120 Then
+        s = Left$(s, 120)
+        Do While Len(s) > 0
+            If Right$(s, 1) <> "." And Right$(s, 1) <> " " Then Exit Do
+            s = Left$(s, Len(s) - 1)
+        Loop
+    End If
+    If s = "" Then s = "Display state"
+    Select Case UCase$(s)       ' reserved device names
+        Case "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9", _
+             "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9"
+            s = s & "_"
+    End Select
+    DsFolderName = s
 End Function
 
 ' Characters Windows doesn't allow in file names become "_"; leftover separators are tidied.

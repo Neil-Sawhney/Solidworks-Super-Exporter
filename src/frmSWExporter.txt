@@ -27,6 +27,7 @@ Private lblDsScope As MSForms.Label
 Private WithEvents cboDsScope As MSForms.ComboBox
 Private lblCfgFilter As MSForms.Label
 Private WithEvents txtCfgFilter As MSForms.TextBox
+Private chkDsFolders As MSForms.CheckBox
 Private lblBatch As MSForms.Label
 Private txtBatch As MSForms.TextBox
 Private WithEvents btnBrowseBatch As MSForms.CommandButton
@@ -90,6 +91,9 @@ Private Const TIP_CFGFILTER As String = "Batch, and Display states with All conf
     "Commas = any, spaces = all. Blank = all."
 Private Const TIP_DSSCOPE As String = "Display states: export each ticked state in the active configuration only, " & _
     "or in every configuration (matching Config filter) that has a state with that name."
+Private Const TIP_DSFOLDERS As String = "Display states: put each state's files in a subfolder named after the state " & _
+    "(<output>\<state>\). A body shown in several states is exported once, into the folder of the state it is exported from. " & _
+    "Remembered for next time."
 Private Const TIP_BATCH As String = "Folder for batch export. Its files are listed when you pick it or click Refresh."
 Private Const TIP_PARTS As String = "How each part is split in a batch. Also used for the parts inside batch assemblies."
 Private Const TIP_FORMATS As String = "Tick the formats to write."
@@ -243,6 +247,9 @@ Private Function BuildScopeSection(ByVal y As Single) As Single
     y = y + ROW_GAP
     Set lblCfgFilter = Lbl("Config filter:", x, y, LBL_W, TIP_CFGFILTER)
     Set txtCfgFilter = Txt(fx, y, fw, TIP_CFGFILTER)
+    y = y + ROW_GAP
+    Set chkDsFolders = Chk("Folder per display state", fx, y, fw, TIP_DSFOLDERS)
+    chkDsFolders.Value = gDsFoldersIni
     y = y + ROW_GAP + 4
     Set lblBatch = Lbl("Batch folder:", x, y, LBL_W, TIP_BATCH)
     Set txtBatch = Txt(fx, y, fw - 26, TIP_BATCH)
@@ -363,7 +370,8 @@ Private Sub btnHelp_Click()
         "Whole part / assembly: the whole model, once per ticked configuration." & vbLf & _
         "Each part: each visible part of the assembly once, without bodies hidden there." & vbLf & _
         "Display states: every visible body of each ticked state. Configurations: active only, or all " & _
-        "(Config filter). A body already exported in that configuration is skipped." & vbLf & _
+        "(Config filter). A body already exported in that configuration is skipped. " & _
+        "Folder per display state: each state's files go in <output>\<state>\." & vbLf & _
         "Each sheet: one file per sheet." & vbLf & _
         "Batch: the listed files; parts split per 'Parts in batch'." & vbLf & vbLf & _
         "FILTERS: commas = any term, spaces = all words (""bracket, plate""; ""top cover"")." & vbLf & _
@@ -475,6 +483,7 @@ Private Sub UpdateModeControls(ByVal md As Long)
     cboDsScope.Enabled = lblDsScope.Enabled
     lblCfgFilter.Enabled = isBatch Or (md = MODE_DISPSTATES And DsAllCfgs())
     txtCfgFilter.Enabled = lblCfgFilter.Enabled
+    chkDsFolders.Enabled = (md = MODE_DISPSTATES)
     ' batch source: only in Batch
     lblBatch.Visible = isBatch
     txtBatch.Visible = isBatch
@@ -897,6 +906,11 @@ Private Function CollectOptions() As Boolean
     gCfgFilter = Trim$(txtCfgFilter.Text)
     gCfgFilterCase = CBool(chkCase.Value)
     gDsAllCfgs = DsAllCfgs()
+    gDsFolders = (gMode = MODE_DISPSTATES) And CBool(chkDsFolders.Value)
+    If CBool(chkDsFolders.Value) <> gDsFoldersIni Then
+        SaveIniOption "DisplayStateFolders", CBool(chkDsFolders.Value)
+        gDsFoldersIni = CBool(chkDsFolders.Value)
+    End If
     CollectOptions = True
 End Function
 

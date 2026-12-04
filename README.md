@@ -45,6 +45,8 @@ Pick **All configurations** and tick both: you get one file per Main body, plus 
 
 Files are named `{file}_{ds}_{config}_{body}`. `_{config}` is dropped when a state is exported in one configuration only.
 A body already exported in the same configuration (through another state) is skipped and logged.
+Tick **Folder per display state** (section 2) to put each state's files in `<output>\<state>\` instead; names stay the same.
+A body shown in several states lands in the folder of the state it was exported from (in the example: Main bodies in `Main\`, every Bracket file in `Bracket\`). The choice is remembered in `SWExporter.ini`.
 The original configuration and display state are restored afterwards. Not available in Batch.
 
 ### Filters
