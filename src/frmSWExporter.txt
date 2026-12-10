@@ -3,8 +3,9 @@
 ' Insert > UserForm, set its (Name) to frmSWExporter, open its code window,
 ' delete anything there and paste this. Leave the form empty in the designer:
 ' every control is created in code.
-' Layout: 1 What to export | 2 Scope / filters (left column)
+' Layout: 1 What to export | 2 Configurations & filters (left column)
 '         3 Formats | 4 Output & naming | 5 Options (right column), buttons bottom-right.
+' System: WHAT (Export box) x CONFIGURATIONS (one shared scope for every model mode).
 '===============================================================================
 Option Explicit
 
@@ -17,17 +18,16 @@ Private WithEvents lstItems As MSForms.ListBox
 Private WithEvents btnAll As MSForms.CommandButton
 Private WithEvents btnNone As MSForms.CommandButton
 Private lblCount As MSForms.Label
-' ---- 2 Scope / filters ----
+' ---- 2 Configurations & filters ----
+Private lblScope As MSForms.Label
+Private WithEvents cboScope As MSForms.ComboBox
+Private lblCfgFilter As MSForms.Label
+Private WithEvents txtCfgFilter As MSForms.TextBox
 Private txtFilter As MSForms.TextBox
 Private WithEvents chkCase As MSForms.CheckBox
 Private WithEvents btnSelMatch As MSForms.CommandButton
 Private WithEvents btnClrMatch As MSForms.CommandButton
 Private WithEvents chkSurf As MSForms.CheckBox
-Private lblDsScope As MSForms.Label
-Private WithEvents cboDsScope As MSForms.ComboBox
-Private lblCfgFilter As MSForms.Label
-Private WithEvents txtCfgFilter As MSForms.TextBox
-Private chkDsFolders As MSForms.CheckBox
 Private lblBatch As MSForms.Label
 Private txtBatch As MSForms.TextBox
 Private WithEvents btnBrowseBatch As MSForms.CommandButton
@@ -50,6 +50,8 @@ Private txtOut As MSForms.TextBox
 Private WithEvents btnBrowseOut As MSForms.CommandButton
 Private txtTemplate As MSForms.TextBox
 Private cboCollision As MSForms.ComboBox
+Private chkCfgFolders As MSForms.CheckBox
+Private chkDsFolders As MSForms.CheckBox
 ' ---- 5 Options + buttons ----
 Private chkDry As MSForms.CheckBox
 Private chkLog As MSForms.CheckBox
@@ -62,10 +64,12 @@ Private mDoc As SldWorks.ModelDoc2
 Private mModeIds() As Long
 Private mFmtIdx() As Long          ' format list row -> gFormats index
 Private mKeys As Collection        ' item list row (1-based) -> key passed to the export
+Private mRowCfgs As Collection     ' item list row (1-based) -> Collection of the configurations it exists in
+Private mScopeCfgs As Collection   ' configurations in scope when the list was filled (active first)
+Private mPrev As Object            ' while refilling: key -> ticked (keeps ticks by key); Nothing otherwise
+Private mStale As Boolean          ' Config filter edited, list not re-read yet (Each body / Each part)
 Private mBusy As Boolean
 Private mFilling As Boolean        ' True while the item list is being refilled
-Private mDsPrevAll As Collection   ' display-state names listed before a refill (keeps ticks by name)
-Private mDsPrevTicked As Collection
 Private mCtlCount As Long
 
 ' ---- layout (points) ----
@@ -79,33 +83,39 @@ Private Const ROW_GAP As Single = 20     ' one field row
 Private Const SECTION_GAP As Single = 8  ' extra space before a section header
 
 ' ---- hover tips ----
-Private Const TIP_MODE As String = "What to export. The choices depend on the open document."
+Private Const TIP_MODE As String = "What to export. The choices depend on the open document. " & _
+    "Which configurations is set once, in section 2, for every mode."
 Private Const TIP_ITEMS As String = "Tick what to export."
-Private Const TIP_COUNT As String = "How many rows are ticked. Display states: how many configuration x state visits " & _
-    "that makes, and how many configurations are skipped because they have no state of that name. Dry run lists every file."
-Private Const TIP_FILTER As String = "Used by Tick / Untick matches. Separate terms with commas (any) or spaces (all): " & _
-    """bracket, plate"" matches either; ""top cover"" needs both."
+Private Const TIP_COUNT As String = "How many rows are ticked and, when more than one configuration is in play, " & _
+    "how many exports that makes per configuration. Dry run lists every file."
+Private Const TIP_SCOPE As String = "Configurations used by every model mode (Whole, Each part, Each body, " & _
+    "Display states, parts in Batch): the active one only, or every configuration matching Config filter. " & _
+    "With several configurations each row shows its configurations and every file name gets the configuration name."
+Private Const TIP_CFGFILTER As String = "Configurations = All: only matching configurations. " & _
+    "Commas = any, spaces = all. Blank = all. Each body / Each part: press Enter to update the list."
+Private Const TIP_FILTER As String = "Used by Tick / Untick matches (matches the row text, configuration names included). " & _
+    "Separate terms with commas (any) or spaces (all): ""bracket, plate"" matches either; ""top cover"" needs both."
 Private Const TIP_CASE As String = "Make Filter and Config filter case-sensitive."
 Private Const TIP_SURF As String = "Also list and export visible surface bodies."
-Private Const TIP_CFGFILTER As String = "Batch, and Display states with All configurations: only matching configurations. " & _
-    "Commas = any, spaces = all. Blank = all."
-Private Const TIP_DSSCOPE As String = "Display states: export each ticked state in the active configuration only, " & _
-    "or in every configuration (matching Config filter) that has a state with that name."
+Private Const TIP_CFGFOLDERS As String = "Put each configuration's files in a subfolder named after it " & _
+    "(<output>\<configuration>\). With Folder per display state too: <output>\<configuration>\<state>\. " & _
+    "The log stays in <output>. Remembered for next time."
 Private Const TIP_DSFOLDERS As String = "Display states: put each state's files in a subfolder named after the state " & _
-    "(<output>\<state>\). A body shown in several states is exported once, into the folder of the state it is exported from. " & _
-    "Remembered for next time."
+    "(<output>\<state>\, or <output>\<configuration>\<state>\ with Folder per configuration). A body shown in several " & _
+    "states of one configuration is exported once, into the folder of the state it is exported from. Remembered for next time."
 Private Const TIP_BATCH As String = "Folder for batch export. Its files are listed when you pick it or click Refresh."
-Private Const TIP_PARTS As String = "How each part is split in a batch. Also used for the parts inside batch assemblies."
+Private Const TIP_PARTS As String = "What each part in a batch exports (also the parts inside batch assemblies). " & _
+    "Configurations (above) decides active only or all matching configurations."
 Private Const TIP_FORMATS As String = "Tick the formats to write."
 Private Const TIP_PDFONE As String = "Ticked: one PDF with all ticked sheets. Unticked: one PDF per sheet."
 Private Const TIP_UNITS As String = "Units for STL and OBJ files."
 Private Const TIP_QUALITY As String = "STL quality. Custom uses the custom tolerance set in SOLIDWORKS."
 Private Const TIP_OUT As String = "Where files go: next to the source file, in a subfolder, or in a custom folder."
 Private Const TIP_OUTTEXT As String = "Subfolder name ({file} and {date} allowed) or custom folder path."
-Private Const TIP_NAME As String = "File name template. Blank = automatic. " & _
-    "Tokens: {file} {config} {body} {ds} {sheet} {component} {date} {rev}"
+Private Const TIP_NAME As String = "File name template. Blank = automatic (the configuration name is added whenever " & _
+    "more than one configuration is exported). Tokens: {file} {config} {asmconfig} {body} {ds} {sheet} {component} {date} {rev}"
 Private Const TIP_EXISTS As String = "What to do when the output file already exists."
-Private Const TIP_DRY As String = "Write nothing; count and log the paths that would be written."
+Private Const TIP_DRY As String = "Write nothing; count the files and list every planned path (opened in Notepad)."
 Private Const TIP_LOG As String = "Save a CSV log of every file written, skipped or failed."
 
 '=============================== LAYOUT HELPERS ================================
@@ -184,6 +194,8 @@ Private Sub UserForm_Initialize()
     gFormLoaded = True
     Set mDoc = swApp.ActiveDoc
     Set mKeys = New Collection
+    Set mRowCfgs = New Collection
+    Set mScopeCfgs = New Collection
     If mDoc Is Nothing Then
         Me.Caption = "SWExporter  (batch - no document open)"
     Else
@@ -206,9 +218,9 @@ Private Function BuildWhatSection(ByVal y As Single) As Single
     Dim x As Single
     x = COL1_X
     y = SectionHeader("1  What to export", x, y, COL1_W)
-    Lbl "Mode:", x, y, 34, TIP_MODE
+    Lbl "Export:", x, y, 34, TIP_MODE
     Set cboMode = Combo(x + 36, y, COL1_W - 36 - 26, TIP_MODE, Empty)
-    Set btnHelp = Btn("?", x + COL1_W - 22, y - 1, 22, "Help: modes, display states, batch, name tokens, dry run.")
+    Set btnHelp = Btn("?", x + COL1_W - 22, y - 1, 22, "Help: what x configurations, folders, batch, name tokens, dry run.")
     y = y + ROW_GAP
     Set lblModeHelp = AddCtl("Forms.Label.1", x, y, COL1_W, 34, , TIP_MODE)
     lblModeHelp.ForeColor = &H606060
@@ -219,17 +231,28 @@ Private Function BuildWhatSection(ByVal y As Single) As Single
     y = y + 144
     Set btnAll = Btn("All", x, y, 50, "Tick every row.")
     Set btnNone = Btn("None", x + 54, y, 50, "Untick every row.")
-    Set lblCount = AddCtl("Forms.Label.1", x + 110, y + 1, COL1_W - 110, 24, , TIP_COUNT)
+    y = y + ROW_GAP + 2
+    ' own full-width row: "n of m ticked" + exports per configuration (2 lines)
+    Set lblCount = AddCtl("Forms.Label.1", x, y, COL1_W, 24, , TIP_COUNT)
     BuildWhatSection = y + 24
 End Function
 
-' 2 Scope / filters: name filter, surface bodies, config filter, batch source (Batch only).
+' 2 Configurations & filters: the shared Configurations scope + Config filter, name filter,
+' surface bodies, batch source (Batch only).
 Private Function BuildScopeSection(ByVal y As Single) As Single
     Dim x As Single, fx As Single, fw As Single
     x = COL1_X
     fx = x + LBL_W + 2              ' fields line up after the captions
     fw = COL1_W - LBL_W - 2
-    y = SectionHeader("2  Scope / filters", x, y, COL1_W)
+    y = SectionHeader("2  Configurations & filters", x, y, COL1_W)
+    Set lblScope = Lbl("Configurations:", x, y, LBL_W, TIP_SCOPE)
+    Set cboScope = Combo(fx, y, fw, TIP_SCOPE, _
+        Array("Active configuration only", "All configurations (Config filter)"))
+    cboScope.ListIndex = 0          ' cboMode has no row yet: cboScope_Change returns at once
+    y = y + ROW_GAP
+    Set lblCfgFilter = Lbl("Config filter:", x, y, LBL_W, TIP_CFGFILTER)
+    Set txtCfgFilter = Txt(fx, y, fw, TIP_CFGFILTER)
+    y = y + ROW_GAP + 4
     Lbl "Filter:", x, y, LBL_W, TIP_FILTER
     Set txtFilter = Txt(fx, y, fw, TIP_FILTER)
     y = y + ROW_GAP
@@ -239,17 +262,6 @@ Private Function BuildScopeSection(ByVal y As Single) As Single
     Set chkCase = Chk("Match case", fx, y, fw, TIP_CASE)
     y = y + ROW_GAP
     Set chkSurf = Chk("Surface bodies", x, y, COL1_W, TIP_SURF)
-    y = y + ROW_GAP
-    Set lblDsScope = Lbl("Configurations:", x, y, LBL_W, TIP_DSSCOPE)
-    Set cboDsScope = Combo(fx, y, fw, TIP_DSSCOPE, _
-        Array("Active configuration only", "All configurations (Config filter)"))
-    cboDsScope.ListIndex = 0
-    y = y + ROW_GAP
-    Set lblCfgFilter = Lbl("Config filter:", x, y, LBL_W, TIP_CFGFILTER)
-    Set txtCfgFilter = Txt(fx, y, fw, TIP_CFGFILTER)
-    y = y + ROW_GAP
-    Set chkDsFolders = Chk("Folder per display state", fx, y, fw, TIP_DSFOLDERS)
-    chkDsFolders.Value = gDsFoldersIni
     y = y + ROW_GAP + 4
     Set lblBatch = Lbl("Batch folder:", x, y, LBL_W, TIP_BATCH)
     Set txtBatch = Txt(fx, y, fw - 26, TIP_BATCH)
@@ -261,8 +273,7 @@ Private Function BuildScopeSection(ByVal y As Single) As Single
     Set chkRecurse = Chk("Include subfolders", fx, y, fw, "Include files in subfolders of the batch folder.")
     y = y + ROW_GAP
     Set lblBatchModel = Lbl("Parts in batch:", x, y, LBL_W, TIP_PARTS)
-    Set cboBatchModel = Combo(fx, y, fw, TIP_PARTS, _
-        Array("Whole part, each configuration", "Each body (active configuration)", "Each body x configuration"))
+    Set cboBatchModel = Combo(fx, y, fw, TIP_PARTS, Array("Whole part", "Each body"))
     cboBatchModel.ListIndex = 0
     BuildScopeSection = y + ROW_H
 End Function
@@ -289,7 +300,7 @@ Private Function BuildFormatsSection(ByVal y As Single) As Single
     BuildFormatsSection = y + ROW_H
 End Function
 
-' 4 Output & naming: output location, folder, name template, collisions.
+' 4 Output & naming: output location, folder, name template, collisions, sub-folders.
 Private Function BuildOutputSection(ByVal y As Single) As Single
     Dim x As Single, fx As Single, fw As Single
     x = COL2_X
@@ -308,11 +319,18 @@ Private Function BuildOutputSection(ByVal y As Single) As Single
     Set txtTemplate = Txt(fx, y, fw, TIP_NAME)
     y = y + 18
     AddCtl "Forms.Label.1", fx, y, fw, 32, _
-           "Blank = automatic. Tokens: {file} {config} {body} {ds} {sheet} {component} {date} {rev}", TIP_NAME
+           "Blank = automatic. {file} {config} {asmconfig} {body} {ds} {sheet} {component} {date} {rev}", TIP_NAME
     y = y + 34
     Lbl "If exists:", x, y, 44, TIP_EXISTS
     Set cboCollision = Combo(fx, y, 110, TIP_EXISTS, Array("Auto-number", "Skip", "Overwrite"))
     cboCollision.ListIndex = 0
+    y = y + ROW_GAP
+    ' optional sub-folders inside the output folder (both together, under the name fields)
+    Set chkCfgFolders = Chk("Folder per configuration", fx, y, fw, TIP_CFGFOLDERS)
+    chkCfgFolders.Value = gCfgFoldersIni
+    y = y + ROW_GAP
+    Set chkDsFolders = Chk("Folder per display state", fx, y, fw, TIP_DSFOLDERS)
+    chkDsFolders.Value = gDsFoldersIni
     BuildOutputSection = y + ROW_H
 End Function
 
@@ -364,20 +382,21 @@ End Sub
 '=================================== HELP ======================================
 Private Sub btnHelp_Click()
     Dim s As String
-    s = "MODES" & vbLf & _
-        "Each body: one file per ticked visible body." & vbLf & _
-        "Each body x configuration: every visible body of every ticked configuration." & vbLf & _
-        "Whole part / assembly: the whole model, once per ticked configuration." & vbLf & _
-        "Each part: each visible part of the assembly once, without bodies hidden there." & vbLf & _
-        "Display states: every visible body of each ticked state. Configurations: active only, or all " & _
-        "(Config filter). A body already exported in that configuration is skipped. " & _
-        "Folder per display state: each state's files go in <output>\<state>\." & vbLf & _
-        "Each sheet: one file per sheet." & vbLf & _
-        "Batch: the listed files; parts split per 'Parts in batch'." & vbLf & vbLf & _
+    s = "WHAT x CONFIGURATIONS" & vbLf & _
+        "Export (section 1) = what: Whole part / assembly, Each part, Each body, Display states, " & _
+        "Each sheet, Batch." & vbLf & _
+        "Configurations (section 2) = where, the same for every model mode and for parts in Batch: " & _
+        "the active one, or all matching Config filter." & vbLf & _
+        "With several configurations, each row shows its configurations, every file name gets the " & _
+        "configuration name, and the count shows the exports per configuration." & vbLf & vbLf & _
+        "Display states: every visible body of each ticked state; a body already exported in that " & _
+        "configuration is skipped." & vbLf & _
+        "Batch: parts = 'Parts in batch' x Configurations; assemblies export each part inside." & vbLf & vbLf & _
+        "SUB-FOLDERS: per configuration <output>\<config>\, per display state <output>\<state>\, " & _
+        "both <output>\<config>\<state>\. The log stays in <output>." & vbLf & _
         "FILTERS: commas = any term, spaces = all words (""bracket, plate""; ""top cover"")." & vbLf & _
-        "NAME: blank = automatic. Tokens {file} {config} {body} {ds} {sheet} {component} {date} {rev}." & vbLf & _
-        "IF EXISTS: Auto-number, Skip or Overwrite." & vbLf & _
-        "DRY RUN: writes nothing; counts and logs the paths." & vbLf & vbLf & _
+        "NAME: blank = automatic. Tokens {file} {config} {asmconfig} {body} {ds} {sheet} {component} {date} {rev}." & vbLf & _
+        "DRY RUN: writes nothing; lists every planned path in Notepad." & vbLf & vbLf & _
         "Hover over a control for details."
     MsgBox s, vbInformation, "SWExporter help"
 End Sub
@@ -392,8 +411,7 @@ Private Function ModeLabel(ByVal md As Long) As String
     isAsm = (DocType() = swDocumentTypes_e.swDocASSEMBLY)
     Select Case md
         Case MODE_BODIES: ModeLabel = "Each body"
-        Case MODE_CFGBODIES: ModeLabel = "Each body x configuration"
-        Case MODE_CONFIGS: ModeLabel = IIf(isAsm, "Whole assembly", "Whole part") & " (per configuration)"
+        Case MODE_CONFIGS: ModeLabel = IIf(isAsm, "Whole assembly", "Whole part")
         Case MODE_COMPONENTS: ModeLabel = "Each part"
         Case MODE_DISPSTATES: ModeLabel = "Display states"
         Case MODE_SHEETS: ModeLabel = "Each sheet"
@@ -401,33 +419,32 @@ Private Function ModeLabel(ByVal md As Long) As String
     End Select
 End Function
 
-' One-line description shown under the mode box (and as its tooltip).
+' Short description shown under the Export box (and as its tooltip).
 Private Function ModeHelp(ByVal md As Long) As String
     Dim isAsm As Boolean
     isAsm = (DocType() = swDocumentTypes_e.swDocASSEMBLY)
     Select Case md
         Case MODE_BODIES
             If isAsm Then
-                ModeHelp = "One file per ticked visible body. Hidden, suppressed and envelope components " & _
-                           "and hidden bodies are skipped."
+                ModeHelp = "One file per ticked visible body, in each configuration of section 2. Hidden, " & _
+                           "suppressed and envelope components and hidden bodies are skipped."
             Else
-                ModeHelp = "One file per ticked body of the active configuration. Only visible bodies are " & _
-                           "listed; tick Surface bodies to add surfaces."
+                ModeHelp = "One file per ticked visible body, in each configuration of section 2. " & _
+                           "Tick Surface bodies to add surfaces."
             End If
-        Case MODE_CFGBODIES
-            ModeHelp = "One file per visible body, in every ticked configuration."
         Case MODE_CONFIGS
-            ModeHelp = "One file of the whole " & IIf(isAsm, "assembly", "part") & " per ticked configuration."
+            ModeHelp = "One file of the whole " & IIf(isAsm, "assembly", "part") & " per ticked configuration " & _
+                       "(the list = the configurations of section 2)."
         Case MODE_COMPONENTS
-            ModeHelp = "One file per visible part (each part + configuration once). " & _
-                       "Bodies hidden in the assembly are left out."
+            ModeHelp = "One file per visible part (each part + configuration once), in each configuration " & _
+                       "of section 2. Bodies hidden in the assembly are left out."
         Case MODE_DISPSTATES
-            ModeHelp = "Every visible body of each ticked display state, one file each. Pick the " & _
-                       "configurations in section 2. Repeats are skipped."
+            ModeHelp = "Every visible body of each ticked display state, one file each, in each configuration " & _
+                       "of section 2 that has the state. Repeats are skipped."
         Case MODE_SHEETS
             ModeHelp = "One file per ticked sheet. PDF: one file or one per sheet (see Formats)."
         Case Else
-            ModeHelp = "Every ticked file in the list. Parts are split per 'Parts in batch'; " & _
+            ModeHelp = "Every ticked file in the list. Parts: 'Parts in batch' x Configurations; " & _
                        "assemblies export each part inside."
     End Select
 End Function
@@ -436,7 +453,7 @@ Private Sub FillModes()
     Dim ids As Variant, i As Long
     Select Case DocType()
         Case swDocumentTypes_e.swDocPART
-            ids = Array(MODE_BODIES, MODE_CFGBODIES, MODE_CONFIGS, MODE_DISPSTATES, MODE_BATCH)
+            ids = Array(MODE_BODIES, MODE_CONFIGS, MODE_DISPSTATES, MODE_BATCH)
         Case swDocumentTypes_e.swDocASSEMBLY
             ids = Array(MODE_CONFIGS, MODE_COMPONENTS, MODE_BODIES, MODE_DISPSTATES, MODE_BATCH)
         Case swDocumentTypes_e.swDocDRAWING
@@ -461,6 +478,21 @@ Private Function CurMode() As Long
     End If
 End Function
 
+Private Function CurScope() As Long
+    If cboScope Is Nothing Then
+        CurScope = CFGSCOPE_ACTIVE
+    ElseIf cboScope.ListIndex = 1 Then
+        CurScope = CFGSCOPE_ALL
+    Else
+        CurScope = CFGSCOPE_ACTIVE
+    End If
+End Function
+
+' True for the modes whose item list depends on the Configurations scope.
+Private Function ListUsesScope(ByVal md As Long) As Boolean
+    ListUsesScope = (md <> MODE_BATCH And md <> MODE_SHEETS)
+End Function
+
 Private Sub cboMode_Change()
     Dim md As Long
     If cboMode.ListIndex < 0 Then Exit Sub
@@ -478,11 +510,14 @@ Private Sub UpdateModeControls(ByVal md As Long)
     Dim isBatch As Boolean, notSheets As Boolean
     isBatch = (md = MODE_BATCH)
     notSheets = (md <> MODE_SHEETS)
-    chkSurf.Enabled = (md = MODE_BODIES Or md = MODE_CFGBODIES Or md = MODE_DISPSTATES Or isBatch)
-    lblDsScope.Enabled = (md = MODE_DISPSTATES)
-    cboDsScope.Enabled = lblDsScope.Enabled
-    lblCfgFilter.Enabled = isBatch Or (md = MODE_DISPSTATES And DsAllCfgs())
+    chkSurf.Enabled = (md = MODE_BODIES Or md = MODE_DISPSTATES Or isBatch)
+    ' Configurations scope: every model mode and Batch (its parts); not for drawing sheets
+    lblScope.Enabled = notSheets
+    cboScope.Enabled = notSheets
+    lblCfgFilter.Enabled = notSheets And (CurScope() = CFGSCOPE_ALL)
     txtCfgFilter.Enabled = lblCfgFilter.Enabled
+    ' sub-folders (section 4)
+    chkCfgFolders.Enabled = notSheets
     chkDsFolders.Enabled = (md = MODE_DISPSTATES)
     ' batch source: only in Batch
     lblBatch.Visible = isBatch
@@ -502,19 +537,65 @@ Private Sub UpdateModeControls(ByVal md As Long)
     chkBinary.Enabled = notSheets
 End Sub
 
+'============================ CONFIGURATIONS SCOPE =============================
+Private Sub cboScope_Change()
+    If mFilling Or cboMode Is Nothing Then Exit Sub
+    If cboMode.ListIndex < 0 Then Exit Sub          ' still building the form
+    UpdateModeControls CurMode()
+    If ListUsesScope(CurMode()) Then
+        RefillKeepTicks
+    Else
+        UpdateCount
+    End If
+End Sub
+
+Private Sub txtCfgFilter_Change()
+    If cboMode Is Nothing Then Exit Sub
+    If cboMode.ListIndex < 0 Then Exit Sub
+    If CurScope() <> CFGSCOPE_ALL Then Exit Sub
+    Select Case CurMode()
+        Case MODE_CONFIGS, MODE_DISPSTATES
+            RefillKeepTicks                         ' cheap: no configuration is activated
+        Case MODE_BODIES, MODE_COMPONENTS
+            mStale = True                           ' re-reading activates configurations: wait for Enter
+            UpdateCount
+    End Select
+End Sub
+
+Private Sub txtCfgFilter_KeyDown(ByVal KeyCode As MSForms.ReturnInteger, ByVal Shift As Integer)
+    If KeyCode = 13 And mStale Then RefillKeepTicks
+End Sub
+
+Private Sub chkCase_Click()
+    If cboMode Is Nothing Then Exit Sub
+    If cboMode.ListIndex < 0 Then Exit Sub
+    If CurScope() = CFGSCOPE_ALL And ListUsesScope(CurMode()) Then RefillKeepTicks
+End Sub
+
 Private Sub chkSurf_Click()
-    If CurMode() = MODE_BODIES Then FillItems      ' body lists depend on it
+    If cboMode Is Nothing Then Exit Sub
+    If cboMode.ListIndex < 0 Then Exit Sub
+    If CurMode() = MODE_BODIES Then RefillKeepTicks     ' body lists depend on it
 End Sub
 
 '================================= ITEM LIST ===================================
 Private Sub ClearItems()
     lstItems.Clear
     Set mKeys = New Collection
+    Set mRowCfgs = New Collection
 End Sub
 
-Private Sub AddListItem(ByVal text As String, ByVal key As String, ByVal ticked As Boolean)
+' One row. cfgs = the configurations the row exists in (for the count); while refilling,
+' a key that was listed before keeps its tick.
+Private Sub AddListItem(ByVal text As String, ByVal key As String, ByVal ticked As Boolean, _
+                        Optional ByVal cfgs As Collection = Nothing)
+    If cfgs Is Nothing Then Set cfgs = New Collection
     lstItems.AddItem text
     mKeys.Add key
+    mRowCfgs.Add cfgs
+    If Not mPrev Is Nothing Then
+        If mPrev.Exists(key) Then ticked = CBool(mPrev(key))
+    End If
     lstItems.Selected(lstItems.ListCount - 1) = ticked
 End Sub
 
@@ -525,69 +606,126 @@ Private Sub AddItems(ByVal c As Collection, ByVal ticked As Boolean)
     Next i
 End Sub
 
+Private Function OneItem(ByVal s As String) As Collection
+    Dim c As Collection
+    Set c = New Collection
+    c.Add s
+    Set OneItem = c
+End Function
+
+' "a, b, c" from a Collection of strings.
+Private Function JoinItems(ByVal c As Collection) As String
+    Dim i As Long, s As String
+    For i = 1 To c.Count
+        If i > 1 Then s = s & ", "
+        s = s & CStr(c(i))
+    Next i
+    JoinItems = s
+End Function
+
+' Row suffix that says which configurations a row belongs to (only when several are in scope).
+Private Function CfgSuffix(ByVal c As Collection) As String
+    If mScopeCfgs.Count <= 1 Or c Is Nothing Then Exit Function
+    If c.Count >= mScopeCfgs.Count Then
+        CfgSuffix = "  (all configs)"
+    Else
+        CfgSuffix = "  (configs: " & JoinItems(c) & ")"
+    End If
+End Function
+
+' End of the list caption: the configuration(s) in scope.
+Private Function ScopeCaption() As String
+    Select Case mScopeCfgs.Count
+        Case 0: ScopeCaption = " - no configuration matches Config filter"
+        Case 1: ScopeCaption = " (" & CStr(mScopeCfgs(1)) & "):"
+        Case Else: ScopeCaption = " in " & mScopeCfgs.Count & " configurations:"
+    End Select
+End Function
+
 Private Sub FillItems()
     Dim md As Long
     md = CurMode()
     mFilling = True
+    mStale = False
     ClearItems
     lstItems.ControlTipText = TIP_ITEMS
-    Select Case md
-        Case MODE_BODIES
-            If DocType() = swDocumentTypes_e.swDocASSEMBLY Then
-                FillAssemblyBodyItems
-            Else
-                lblItems.Caption = "Visible bodies:"
-                AddItems GetBodyNames(mDoc, CBool(chkSurf.Value)), True
-            End If
-        Case MODE_CONFIGS, MODE_CFGBODIES
-            lblItems.Caption = IIf(md = MODE_CONFIGS, "Configurations:", "Configurations (all visible bodies of each):")
-            FillConfigItems
-        Case MODE_COMPONENTS
-            lblItems.Caption = "Parts [configuration] (each once):"
-            FillPartItems
-        Case MODE_DISPSTATES
-            FillDisplayStateItems
-        Case MODE_SHEETS
-            lblItems.Caption = "Sheets:"
-            FillSheetItems
-        Case MODE_BATCH
-            lblItems.Caption = "Files:"
-            FillBatchItems
-    End Select
+    lblItems.ControlTipText = TIP_ITEMS
+    Set mScopeCfgs = New Collection
+    If md = MODE_SHEETS Then
+        lblItems.Caption = "Sheets:"
+        FillSheetItems
+    ElseIf md = MODE_BATCH Or mDoc Is Nothing Then
+        lblItems.Caption = "Files:"
+        FillBatchItems
+    Else
+        Set mScopeCfgs = ScopeConfigs(mDoc, CurScope(), Trim$(txtCfgFilter.Text), CBool(chkCase.Value))
+        If mScopeCfgs.Count > 1 Then
+            lblItems.ControlTipText = "Configurations in scope: " & JoinItems(mScopeCfgs)
+            lstItems.ControlTipText = "Each row shows the configurations it exists in. " & _
+                                      "Configurations in scope: " & JoinItems(mScopeCfgs)
+        End If
+        Select Case md
+            Case MODE_CONFIGS
+                FillConfigItems
+            Case MODE_DISPSTATES
+                FillDisplayStateItems
+            Case Else
+                FillScannedItems md
+        End Select
+    End If
     mFilling = False
     UpdateCount
 End Sub
 
-' Assembly Each body: one row per body shown in the assembly; key = "path|config" & Tab & body.
-Private Sub FillAssemblyBodyItems()
-    Dim d As Object, dc As Object, k As Variant, c As Collection, i As Long
-    lblItems.Caption = "Visible bodies (part [configuration] : body):"
-    Set d = VisibleBodyMap(mDoc, CBool(chkSurf.Value), dc)
-    For Each k In d.Keys
-        Set c = d(k)
-        For i = 1 To c.Count
-            AddListItem PartKeyDisplay(CStr(k)) & " : " & CStr(c(i)), CStr(k) & vbTab & CStr(c(i)), True
-        Next i
-    Next k
-End Sub
-
-' Configurations, the active one ticked.
+' Whole part / assembly: one row per configuration in scope, all ticked.
 Private Sub FillConfigItems()
-    Dim v As Variant, i As Long, activeName As String
-    activeName = mDoc.ConfigurationManager.ActiveConfiguration.Name
-    v = mDoc.GetConfigurationNames
-    If IsArray(v) Then
-        For i = LBound(v) To UBound(v)
-            AddListItem CStr(v(i)), CStr(v(i)), (CStr(v(i)) = activeName)
-        Next i
+    Dim i As Long
+    If CurScope() = CFGSCOPE_ALL Then
+        lblItems.Caption = "Configurations (matching Config filter):"
+    Else
+        lblItems.Caption = "Configuration (active):"
     End If
+    For i = 1 To mScopeCfgs.Count
+        AddListItem CStr(mScopeCfgs(i)), CStr(mScopeCfgs(i)), True, OneItem(CStr(mScopeCfgs(i)))
+    Next i
 End Sub
 
-Private Sub FillPartItems()
-    Dim d As Object, k As Variant
-    Set d = AssemblyParts(mDoc, True)
+' Each body (part / assembly) and Each part: rows read in every configuration in scope,
+' one row per body / part (de-duplicated), with the configurations it exists in.
+Private Sub FillScannedItems(ByVal md As Long)
+    Dim d As Object, k As Variant, txt As String, isAsm As Boolean, base As String, key As String
+    Dim nCfg As Long, t As Long
+    isAsm = (DocType() = swDocumentTypes_e.swDocASSEMBLY)
+    nCfg = mScopeCfgs.Count
+    If md = MODE_COMPONENTS Then
+        base = "Parts [part configuration]"
+    ElseIf isAsm Then
+        base = "Visible bodies (part [configuration] : body)"
+    Else
+        base = "Visible bodies"
+    End If
+    lblItems.Caption = base & ScopeCaption()
+    If nCfg = 0 Then Exit Sub
+    If nCfg > 1 Then
+        ShowStatus "Reading " & nCfg & " configurations..."
+        Me.MousePointer = fmMousePointerHourGlass
+    End If
+    Set d = ScanItems(mDoc, md, mScopeCfgs, CBool(chkSurf.Value))
+    If nCfg > 1 Then
+        Me.MousePointer = fmMousePointerDefault
+        ShowStatus ""
+    End If
     For Each k In d.Keys
-        AddListItem PartKeyDisplay(CStr(k)), CStr(k), True
+        key = CStr(k)
+        If md = MODE_COMPONENTS Then
+            txt = PartKeyDisplay(key)
+        ElseIf isAsm Then
+            t = InStr(key, vbTab)
+            txt = PartKeyDisplay(Left$(key, t - 1)) & " : " & Mid$(key, t + 1)
+        Else
+            txt = key
+        End If
+        AddListItem txt & CfgSuffix(d(k)), key, True, d(k)
     Next k
 End Sub
 
@@ -612,103 +750,108 @@ Private Sub FillBatchItems()
     AddItems ListModelFiles(txtBatch.Text, CBool(chkRecurse.Value)), True
 End Sub
 
-' Display states: one row per state name.
-'   Active configuration only: the states of the active configuration, all ticked.
-'   All configurations: every state name found in the configurations matching Config filter
-'   (active configuration's states first); names in the active configuration start ticked.
-' When the list is rebuilt (scope / Config filter / Match case change) ticks are kept by name.
+' Display states: one row per state name (never one per configuration).
+'   One configuration in scope: its states, all ticked.
+'   Several: every state name found in them (active configuration's states first), each row
+'   followed by the configurations that have it; the active configuration's states start ticked.
 Private Sub FillDisplayStateItems()
-    Dim act As String, actStates As Collection, names As Collection, cfgs As Collection
-    Dim c As Collection, i As Long, j As Long, s As String, tick As Boolean
+    Dim act As String, actStates As Collection, names As Collection, per As Object
+    Dim c As Collection, i As Long, j As Long, s As String, cfg As String
     act = mDoc.ConfigurationManager.ActiveConfiguration.Name
     Set actStates = ConfigDisplayStates(mDoc, act)
     Set names = New Collection
-    If DsAllCfgs() Then
-        lblItems.Caption = "Display states (all matching configurations):"
-        lstItems.ControlTipText = "Each ticked state is exported in every matching configuration that has it."
-        Set cfgs = ConfigsForDisplayStates(mDoc, Trim$(txtCfgFilter.Text), CBool(chkCase.Value))
-        For i = 1 To cfgs.Count
-            Set c = ConfigDisplayStates(mDoc, CStr(cfgs(i)))
-            For j = 1 To c.Count
-                AddUnique names, CStr(c(j))
-            Next j
-        Next i
-    Else
-        lblItems.Caption = "Display states (" & act & "):"
-        lstItems.ControlTipText = "Each ticked state is exported in the active configuration '" & act & "'."
-        For i = 1 To actStates.Count
-            AddUnique names, CStr(actStates(i))
-        Next i
+    Set per = CreateObject("Scripting.Dictionary")
+    For i = 1 To mScopeCfgs.Count
+        cfg = CStr(mScopeCfgs(i))
+        Set c = ConfigDisplayStates(mDoc, cfg)
+        For j = 1 To c.Count
+            s = CStr(c(j))
+            If Not per.Exists(s) Then
+                per.Add s, New Collection
+                names.Add s
+            End If
+            AddUnique per(s), cfg
+        Next j
+    Next i
+    lblItems.Caption = "Display states" & ScopeCaption()
+    If mScopeCfgs.Count <= 1 Then
+        lstItems.ControlTipText = "Each ticked state is exported in the configuration shown above."
     End If
     For i = 1 To names.Count
         s = CStr(names(i))
-        If mDsPrevAll Is Nothing Then
-            tick = InCollection(actStates, s)
-        ElseIf InCollection(mDsPrevAll, s) Then
-            tick = InCollection(mDsPrevTicked, s)
-        Else
-            tick = InCollection(actStates, s)
-        End If
-        AddListItem s, s, tick
+        AddListItem s & CfgSuffix(per(s)), s, InCollection(actStates, s) Or mScopeCfgs.Count <= 1, per(s)
     Next i
 End Sub
 
-' Rebuilds the display-state list keeping the ticks by state name.
-Private Sub RefillDisplayStates()
+' Rebuilds the item list keeping the ticks by key (rows that are new get their default tick).
+Private Sub RefillKeepTicks()
     Dim i As Long
-    If CurMode() <> MODE_DISPSTATES Then Exit Sub
-    Set mDsPrevAll = New Collection
-    Set mDsPrevTicked = New Collection
+    If cboMode Is Nothing Then Exit Sub
+    If cboMode.ListIndex < 0 Then Exit Sub
+    Set mPrev = CreateObject("Scripting.Dictionary")
     For i = 0 To lstItems.ListCount - 1
-        AddUnique mDsPrevAll, CStr(mKeys(i + 1))
-        If lstItems.Selected(i) Then AddUnique mDsPrevTicked, CStr(mKeys(i + 1))
+        mPrev(CStr(mKeys(i + 1))) = lstItems.Selected(i)
     Next i
     FillItems
-    Set mDsPrevAll = Nothing
-    Set mDsPrevTicked = Nothing
+    Set mPrev = Nothing
 End Sub
 
-Private Function DsAllCfgs() As Boolean
-    If Not cboDsScope Is Nothing Then DsAllCfgs = (cboDsScope.ListIndex = 1)
-End Function
-
-Private Sub cboDsScope_Change()
-    If mFilling Or cboMode Is Nothing Then Exit Sub
-    If cboMode.ListIndex < 0 Then Exit Sub          ' still building the form
-    UpdateModeControls CurMode()
-    RefillDisplayStates
-End Sub
-
-' "3 of 8 ticked"; Display states adds the number of configuration x state visits.
+' "3 of 8 ticked"; with several configurations (or in Display states) a second line with
+' the exports per configuration, e.g. "7 runs - Default: 3, Long: 2, Short: 2".
 Private Sub UpdateCount()
-    Dim i As Long, n As Long, sel As Collection, plan As Collection, missing As Collection
+    Dim i As Long, j As Long, n As Long, md As Long, sel As Collection, plan As Collection
+    Dim missing As Collection, cnt As Object, c As Collection, runs As Long, s As String
+    Dim line2 As String, cfg As String
     If mFilling Or lblCount Is Nothing Then Exit Sub
+    md = CurMode()
     Set sel = New Collection
+    Set cnt = CreateObject("Scripting.Dictionary")
     For i = 0 To lstItems.ListCount - 1
         If lstItems.Selected(i) Then
             n = n + 1
             sel.Add CStr(mKeys(i + 1))
+            If md <> MODE_DISPSTATES Then
+                Set c = mRowCfgs(i + 1)
+                For j = 1 To c.Count
+                    cfg = CStr(c(j))
+                    cnt(cfg) = cnt(cfg) + 1
+                    runs = runs + 1
+                Next j
+            End If
         End If
     Next i
-    lblCount.Caption = n & " of " & lstItems.ListCount & " ticked"
-    If CurMode() = MODE_DISPSTATES And n > 0 Then
-        Set missing = New Collection
-        Set plan = DisplayStatePlan(mDoc, sel, DsAllCfgs(), Trim$(txtCfgFilter.Text), CBool(chkCase.Value), missing)
-        lblCount.Caption = lblCount.Caption & vbLf & plan.Count & " state/config run(s)" & _
-                           IIf(missing.Count > 0, ", " & missing.Count & " skipped", "")
+    s = n & " of " & lstItems.ListCount & " ticked"
+    Set missing = New Collection
+    If md = MODE_DISPSTATES And n > 0 And Not mDoc Is Nothing Then
+        Set plan = DisplayStatePlan(mDoc, sel, mScopeCfgs, missing)
+        runs = plan.Count
+        For i = 1 To plan.Count
+            cfg = Split(CStr(plan(i)), vbTab)(0)
+            cnt(cfg) = cnt(cfg) + 1
+        Next i
     End If
+    If mStale Then
+        line2 = "Config filter changed - press Enter in it to update the list."
+    ElseIf cnt.Count > 1 Then
+        line2 = runs & " runs -"
+        For i = 1 To mScopeCfgs.Count               ' in scope order (active configuration first)
+            cfg = CStr(mScopeCfgs(i))
+            If cnt.Exists(cfg) Then line2 = line2 & " " & cfg & ": " & cnt(cfg) & ","
+        Next i
+        line2 = Left$(line2, Len(line2) - 1)
+    ElseIf md = MODE_DISPSTATES And n > 0 Then
+        line2 = runs & " state run(s)"
+    End If
+    If md = MODE_DISPSTATES And missing.Count > 0 And Not mStale Then
+        line2 = line2 & IIf(line2 <> "", ", ", "") & missing.Count & " skipped (state not in config)"
+    End If
+    If line2 <> "" Then s = s & vbLf & line2
+    lblCount.Caption = s
+    lblCount.ControlTipText = s & vbLf & TIP_COUNT
 End Sub
 
 Private Sub lstItems_Change()
     UpdateCount
-End Sub
-
-Private Sub txtCfgFilter_Change()
-    If CurMode() = MODE_DISPSTATES And DsAllCfgs() Then RefillDisplayStates
-End Sub
-
-Private Sub chkCase_Click()
-    If CurMode() = MODE_DISPSTATES And DsAllCfgs() Then RefillDisplayStates
 End Sub
 
 '================================ FORMAT LIST ==================================
@@ -827,7 +970,7 @@ Private Sub btnAddFiles_Click()
             End If
         Next j
         If Not dup Then
-            AddListItem c(i), c(i), True
+            AddListItem CStr(c(i)), CStr(c(i)), True
             n = n + 1
         End If
     Next i
@@ -902,11 +1045,16 @@ Private Function CollectOptions() As Boolean
     gDryRun = CBool(chkDry.Value)
     gWriteLog = CBool(chkLog.Value)
     gBatchFolder = Trim$(txtBatch.Text)
-    gBatchModelMode = Choose(cboBatchModel.ListIndex + 1, MODE_CONFIGS, MODE_BODIES, MODE_CFGBODIES)
+    If cboBatchModel.ListIndex = 1 Then gBatchModelMode = MODE_BODIES Else gBatchModelMode = MODE_CONFIGS
+    gCfgScope = CurScope()
     gCfgFilter = Trim$(txtCfgFilter.Text)
     gCfgFilterCase = CBool(chkCase.Value)
-    gDsAllCfgs = DsAllCfgs()
+    gCfgFolders = (gMode <> MODE_SHEETS) And CBool(chkCfgFolders.Value)
     gDsFolders = (gMode = MODE_DISPSTATES) And CBool(chkDsFolders.Value)
+    If CBool(chkCfgFolders.Value) <> gCfgFoldersIni Then
+        SaveIniOption "ConfigFolders", CBool(chkCfgFolders.Value)
+        gCfgFoldersIni = CBool(chkCfgFolders.Value)
+    End If
     If CBool(chkDsFolders.Value) <> gDsFoldersIni Then
         SaveIniOption "DisplayStateFolders", CBool(chkDsFolders.Value)
         gDsFoldersIni = CBool(chkDsFolders.Value)
@@ -916,12 +1064,18 @@ End Function
 
 Private Sub btnExport_Click()
     If mBusy Then Exit Sub
+    If mStale Then
+        RefillKeepTicks
+        MsgBox "The list was updated for the new Config filter. Check the ticks, then click Export again.", _
+               vbInformation, "SWExporter"
+        Exit Sub
+    End If
     If Not CollectItems() Then Exit Sub
     If Not CollectFormats() Then Exit Sub
     If Not CollectOptions() Then Exit Sub
 
     If gMode = MODE_DISPSTATES Then
-        If DisplayStatePlan(mDoc, gSelItems, gDsAllCfgs, gCfgFilter, gCfgFilterCase).Count = 0 Then
+        If DisplayStatePlan(mDoc, gSelItems, ScopeConfigs(mDoc, gCfgScope, gCfgFilter, gCfgFilterCase)).Count = 0 Then
             MsgBox "None of the ticked display states exists in the chosen configurations.", _
                    vbExclamation, "SWExporter"
             Exit Sub

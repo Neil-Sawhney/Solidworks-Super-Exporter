@@ -1,9 +1,9 @@
 '===============================================================================
 ' SWExporter - standard module.  Paste into a new module (Insert > Module).
 ' Successor to Lenny Kikstra's DocExport (v1.30).  Entry point: main
-' Exports each body, each body x configuration, whole models per configuration,
-' each part of an assembly, each visible body of each display state, drawing
-' sheets, or a batch of files to
+' Exports WHAT (whole model, each part, each body, each visible body of each display
+' state, drawing sheets, or a batch of files) x CONFIGURATIONS (active only, or all
+' matching the Config filter) to
 ' STL/STEP/IGES/X_T/SAT/3MF/GLB/OBJ/PDF/eDrawings/DWG/DXF/JPG/PNG.
 ' References (Tools > References):
 '   SldWorks <year> Type Library
@@ -42,20 +42,29 @@ Private Declare PtrSafe Function GetActiveWindow Lib "user32" () As LongPtr
 Public swApp As SldWorks.SldWorks
 
 '================================ MODES ========================================
-' Ids are never renumbered. 6 and 7 are retired (see NormalizeMode).
+' Two independent choices:
+'   WHAT  = the mode (Export box), below.
+'   WHERE = gCfgScope: the configurations every model mode runs in (CFGSCOPE_*),
+'           refined by the Config filter when it is "All".
+' Ids are never renumbered. 2, 6 and 7 are retired (see NormalizeMode / RunExport).
 Public Const MODE_BODIES As Long = 0        ' Each body (part: visible bodies; assembly: visible-bodies walk)
-Public Const MODE_CONFIGS As Long = 1       ' Whole part / Whole assembly, per configuration
-Public Const MODE_CFGBODIES As Long = 2     ' Each body x configuration (parts)
+Public Const MODE_CONFIGS As Long = 1       ' Whole part / Whole assembly
 Public Const MODE_SHEETS As Long = 3        ' Each sheet (drawings)
 Public Const MODE_BATCH As Long = 4         ' Batch (folder or files)
 Public Const MODE_COMPONENTS As Long = 5    ' Each part (assemblies)
 Public Const MODE_DISPSTATES As Long = 8    ' Display states: each visible body of each ticked state
+Private Const MODE_OLD_CFGBODIES As Long = 2    ' retired "Each body x configuration" -> MODE_BODIES + CFGSCOPE_ALL
 Private Const MODE_OLD_COMPBODIES As Long = 6   ' retired "Components x bodies" -> MODE_BODIES
 Private Const MODE_OLD_VISBODIES As Long = 7    ' retired "Visible bodies" -> MODE_BODIES
 
-' Display states mode: item keys are display state names (one row per name).
-' gDsAllCfgs = False: each ticked state is exported in the active configuration only.
-' gDsAllCfgs = True:  in every configuration matching Config filter that has a state of that name.
+' Configurations scope (shared by Whole, Each part, Each body, Display states and parts in Batch)
+Public Const CFGSCOPE_ACTIVE As Long = 0    ' the active configuration only (batch: each file's active one)
+Public Const CFGSCOPE_ALL As Long = 1       ' every configuration matching the Config filter, active one first
+
+' A "run configuration" is the configuration of the exported document (part, assembly; batch:
+' each file) that is active during one visit. When a run visits more than one configuration,
+' every automatic file name contains the configuration name. "Folder per configuration" puts
+' each visit's files in <output>\<run configuration>\.
 
 ' ---- format table (filled from the ini or the built-in defaults) ----
 Public Type ExportFormat
@@ -84,11 +93,13 @@ Public gPdfCombined As Boolean
 Public gDryRun As Boolean
 Public gWriteLog As Boolean
 Public gBatchFolder As String
-Public gBatchModelMode As Long       ' MODE_CONFIGS / MODE_BODIES / MODE_CFGBODIES
-Public gCfgFilter As String          ' batch / display states: only configs containing this ("" = all)
+Public gBatchModelMode As Long       ' parts in batch: MODE_CONFIGS (whole) / MODE_BODIES (each body)
+Public gCfgScope As Long             ' CFGSCOPE_ACTIVE / CFGSCOPE_ALL
+Public gCfgFilter As String          ' CFGSCOPE_ALL: only configs matching this (multi-keyword, "" = all)
 Public gCfgFilterCase As Boolean
-Public gDsAllCfgs As Boolean           ' display states: all configurations (True) or active only (False)
-Public gDsFolders As Boolean           ' display states: put each state's files in <output>\<state name>\
+Public gCfgFolders As Boolean          ' put each run configuration's files in <output>\<configuration>\
+Public gCfgFoldersIni As Boolean       ' saved choice for gCfgFolders ([OPTIONS] ConfigFolders in the ini)
+Public gDsFolders As Boolean           ' display states: put each state's files in <output>\[<config>\]<state name>\
 Public gDsFoldersIni As Boolean        ' saved choice for gDsFolders ([OPTIONS] DisplayStateFolders in the ini)
 Public gCancel As Boolean
 Public gFormLoaded As Boolean
@@ -108,8 +119,10 @@ Private mFso As Object
 Private mBodyFilter As Collection    ' assembly export: body names shown in the assembly (Nothing = no filter)
 Private mFilterStrict As Boolean     ' True = never fall back to "all bodies" when no name matches
 Private mDispState As String         ' value of {ds}; "" outside Display states mode
-Private mDsOneCfg As Boolean         ' Display states: this state is exported in one configuration only
-Private mDsDone As Object            ' Display states: config (part: name; assembly: "path|config") & Tab & body -> state
+Private mDsDone As Object            ' Display states: run config & Tab & [assembly: "path|config" & Tab &] body -> state
+Private mRunCfg As String            ' run configuration of the current visit ({asmconfig}, config folder); "" = none
+Private mMultiCfg As Boolean         ' this document's run visits more than one configuration
+Private mCfgLocked As Boolean        ' True while a caller (assembly / display-state loop) owns mRunCfg / mMultiCfg
 
 ' ---- mesh buffer for the GLB/OBJ writer (meters, 9 floats per triangle) ----
 Private mPos() As Single
@@ -123,9 +136,11 @@ Private Function FS() As Object
 End Function
 
 ' Maps retired mode ids to their replacement, so old callers keep working.
+' Old id 2 (Each body x configuration) becomes Each body; RunExport also sets
+' gCfgScope = CFGSCOPE_ALL for it (the configurations half of the old mode).
 Public Function NormalizeMode(ByVal md As Long) As Long
     Select Case md
-        Case MODE_OLD_COMPBODIES, MODE_OLD_VISBODIES: NormalizeMode = MODE_BODIES
+        Case MODE_OLD_CFGBODIES, MODE_OLD_COMPBODIES, MODE_OLD_VISBODIES: NormalizeMode = MODE_BODIES
         Case Else: NormalizeMode = md
     End Select
 End Function
@@ -141,6 +156,7 @@ Public Sub LoadFormats(Optional ByVal notAMacro As Boolean)
     Dim iniPath As String, ts As Object, ln As String, section As String
     gFormatCount = 0
     gDsFoldersIni = False
+    gCfgFoldersIni = False
     ReDim gFormats(0 To 31)
     On Error GoTo Fallback
     iniPath = MacroFolder() & "\SWExporter.ini"
@@ -187,6 +203,7 @@ Private Sub ParseIniOption(ByVal ln As String)
     v = UCase$(Trim$(Replace(Mid$(ln, k + 1), """", "")))
     Select Case nm
         Case "DISPLAYSTATEFOLDERS": gDsFoldersIni = (v = "ON" Or v = "1" Or v = "TRUE" Or v = "YES")
+        Case "CONFIGFOLDERS": gCfgFoldersIni = (v = "ON" Or v = "1" Or v = "TRUE" Or v = "YES")
     End Select
 End Sub
 
@@ -371,48 +388,50 @@ Public Function ConfigNamesActiveFirst(m As SldWorks.ModelDoc2) As Collection
     End If
 End Function
 
-' Visits for the ticked display states: "config" & Tab & "state" & Tab & "1"|"0"
-' ("1" = this state is visited in one configuration only, so the name can drop {config}).
-' sel = ticked state names. allCfgs = False: active configuration only; True: every
-' configuration matching cfgFilter (multi-keyword, see MatchesFilter), active one first.
+' Visits for the ticked display states: "config" & Tab & "state", grouped by configuration
+' in the order of cfgs (see ScopeConfigs: active first). sel = ticked state names.
 ' missing (optional) receives "config" & Tab & "state" for configurations without that state.
-Public Function DisplayStatePlan(m As SldWorks.ModelDoc2, ByVal sel As Collection, ByVal allCfgs As Boolean, _
-                                 ByVal cfgFilter As String, ByVal caseSens As Boolean, _
+Public Function DisplayStatePlan(m As SldWorks.ModelDoc2, ByVal sel As Collection, ByVal cfgs As Collection, _
                                  Optional ByVal missing As Collection) As Collection
-    Dim plan As Collection, cfgs As Collection, have As Collection, raw As Collection
-    Dim perState As Object, i As Long, j As Long, act As String, cfg As String, pr() As String
+    Dim plan As Collection, have As Collection, i As Long, j As Long, cfg As String, st As String
     Set plan = New Collection
     Set DisplayStatePlan = plan
-    If m Is Nothing Or sel Is Nothing Then Exit Function
+    If m Is Nothing Or sel Is Nothing Or cfgs Is Nothing Then Exit Function
     If sel.Count = 0 Then Exit Function
-    Set raw = New Collection
-    Set perState = CreateObject("Scripting.Dictionary")
-    act = m.ConfigurationManager.ActiveConfiguration.Name
-    If allCfgs Then
-        Set cfgs = ConfigsForDisplayStates(m, cfgFilter, caseSens)
-    Else
-        Set cfgs = New Collection
-        cfgs.Add act
-    End If
     For i = 1 To cfgs.Count
         cfg = CStr(cfgs(i))
         Set have = ConfigDisplayStates(m, cfg)
         For j = 1 To sel.Count
-            AddVisit raw, perState, have, missing, cfg, CStr(sel(j))
+            st = CStr(sel(j))
+            If InCollection(have, st) Then
+                plan.Add cfg & vbTab & st
+            ElseIf Not missing Is Nothing Then
+                missing.Add cfg & vbTab & st
+            End If
         Next j
-    Next i
-    For i = 1 To raw.Count
-        pr = Split(CStr(raw(i)), vbTab)
-        plan.Add raw(i) & vbTab & IIf(perState(pr(1)) = 1, "1", "0")
     Next i
 End Function
 
-' Configurations used by "All configurations": active first, then the rest, filtered by cfgFilter.
-Public Function ConfigsForDisplayStates(m As SldWorks.ModelDoc2, ByVal cfgFilter As String, _
-                                        ByVal caseSens As Boolean) As Collection
+' Number of different configurations in a DisplayStatePlan (the plan is grouped by configuration).
+Public Function PlanConfigCount(ByVal plan As Collection) As Long
+    Dim i As Long, cfg As String, last As String, n As Long
+    If plan Is Nothing Then Exit Function
+    For i = 1 To plan.Count
+        cfg = Split(CStr(plan(i)), vbTab)(0)
+        If n = 0 Or cfg <> last Then
+            n = n + 1
+            last = cfg
+        End If
+    Next i
+    PlanConfigCount = n
+End Function
+
+' Every configuration matching cfgFilter (multi-keyword, see MatchesFilter): active first, then the rest.
+Public Function FilteredConfigs(m As SldWorks.ModelDoc2, ByVal cfgFilter As String, _
+                                ByVal caseSens As Boolean) As Collection
     Dim all As Collection, c As Collection, i As Long
     Set c = New Collection
-    Set ConfigsForDisplayStates = c
+    Set FilteredConfigs = c
     If m Is Nothing Then Exit Function
     Set all = ConfigNamesActiveFirst(m)
     For i = 1 To all.Count
@@ -420,14 +439,93 @@ Public Function ConfigsForDisplayStates(m As SldWorks.ModelDoc2, ByVal cfgFilter
     Next i
 End Function
 
-Private Sub AddVisit(ByVal raw As Collection, ByVal perState As Object, ByVal have As Collection, _
-                     ByVal missing As Collection, ByVal cfg As String, ByVal st As String)
-    If InCollection(have, st) Then
-        raw.Add cfg & vbTab & st
-        perState(st) = perState(st) + 1
-    ElseIf Not missing Is Nothing Then
-        missing.Add cfg & vbTab & st
+' The configurations a model mode runs in (the shared Configurations scope):
+' CFGSCOPE_ACTIVE = the active configuration; CFGSCOPE_ALL = FilteredConfigs (may be empty).
+Public Function ScopeConfigs(m As SldWorks.ModelDoc2, ByVal scope As Long, ByVal cfgFilter As String, _
+                             ByVal caseSens As Boolean) As Collection
+    Dim c As Collection
+    If scope = CFGSCOPE_ALL Then
+        Set ScopeConfigs = FilteredConfigs(m, cfgFilter, caseSens)
+    Else
+        Set c = New Collection
+        If Not m Is Nothing Then c.Add CStr(m.ConfigurationManager.ActiveConfiguration.Name)
+        Set ScopeConfigs = c
     End If
+End Function
+
+' Item rows for Each body / Each part, read in every configuration of cfgs. Configurations
+' that are not active are activated one by one; the original configuration and the selection
+' are restored afterwards. Returns a Dictionary key -> Collection of the configurations (of cfgs,
+' in that order) in which the row exists:
+'   part, any mode:            key = body name (visible bodies; surfaces if inclSurf)
+'   assembly, MODE_BODIES:     key = "path|referenced config" & Tab & body (visible-bodies walk)
+'   assembly, MODE_COMPONENTS: key = "path|referenced config" (visible parts)
+Public Function ScanItems(m As SldWorks.ModelDoc2, ByVal what As Long, ByVal cfgs As Collection, _
+                          ByVal inclSurf As Boolean) As Object
+    Dim d As Object, origCfg As String, selObjs As Collection, i As Long, cfg As String, switched As Boolean
+    Set d = CreateObject("Scripting.Dictionary")
+    Set ScanItems = d
+    If m Is Nothing Or cfgs Is Nothing Then Exit Function
+    origCfg = m.ConfigurationManager.ActiveConfiguration.Name
+    On Error GoTo EH
+    For i = 1 To cfgs.Count
+        cfg = CStr(cfgs(i))
+        If m.ConfigurationManager.ActiveConfiguration.Name <> cfg Then
+            If Not switched Then
+                Set selObjs = SaveSelection(m)
+                switched = True
+            End If
+            If Not m.ShowConfiguration2(cfg) Then GoTo NextCfg
+        End If
+        ScanOneConfig m, what, inclSurf, cfg, d
+NextCfg:
+        DoEvents
+    Next i
+Cleanup:
+    On Error Resume Next
+    If switched Then
+        If m.ConfigurationManager.ActiveConfiguration.Name <> origCfg Then m.ShowConfiguration2 origCfg
+        RestoreSelection m, selObjs
+        m.GraphicsRedraw2
+    End If
+    Exit Function
+EH:
+    Resume Cleanup
+End Function
+
+Private Sub ScanOneConfig(m As SldWorks.ModelDoc2, ByVal what As Long, ByVal inclSurf As Boolean, _
+                          ByVal cfg As String, ByVal d As Object)
+    Dim c As Collection, i As Long, map As Object, comps As Object, k As Variant
+    If m.GetType = swDocumentTypes_e.swDocPART Then
+        Set c = GetBodyNames(m, inclSurf)
+        For i = 1 To c.Count
+            AddRowCfg d, CStr(c(i)), cfg
+        Next i
+    ElseIf what = MODE_COMPONENTS Then
+        Set map = AssemblyParts(m, True)
+        For Each k In map.Keys
+            AddRowCfg d, CStr(k), cfg
+        Next k
+    Else
+        Set map = VisibleBodyMap(m, inclSurf, comps)
+        For Each k In map.Keys
+            Set c = map(k)
+            For i = 1 To c.Count
+                AddRowCfg d, CStr(k) & vbTab & CStr(c(i)), cfg
+            Next i
+        Next k
+    End If
+End Sub
+
+Private Sub AddRowCfg(ByVal d As Object, ByVal key As String, ByVal cfg As String)
+    Dim c As Collection
+    If d.Exists(key) Then
+        Set c = d(key)
+    Else
+        Set c = New Collection
+        d.Add key, c
+    End If
+    AddUnique c, cfg
 End Sub
 
 ' Multi-keyword filter (used by the item Filter and Config filter):
@@ -780,6 +878,7 @@ Public Sub RunExport(m As SldWorks.ModelDoc2)
     Dim oldBin As Boolean, oldOneFile As Boolean, oldUnits As Long, oldQual As Long
     Dim oldDxf As Long, oldStep As Long, origActive As SldWorks.ModelDoc2
     Dim t0 As Date, logDir As String, logFile As String, msg As String, e As Long
+    Dim runCfgs As Collection, dryFile As String, i As Long
 
     Set mPlanned = New Collection
     Set mDone = CreateObject("Scripting.Dictionary")
@@ -789,9 +888,24 @@ Public Sub RunExport(m As SldWorks.ModelDoc2)
     Set mBodyFilter = Nothing
     mFilterStrict = False
     mDispState = ""
-    mDsOneCfg = False
+    mRunCfg = ""
+    mMultiCfg = False
+    mCfgLocked = False
     Set mDsDone = CreateObject("Scripting.Dictionary")
     mDsDone.CompareMode = vbTextCompare
+    ' retired "Each body x configuration" (id 2): gSelItems held configuration names
+    ' -> Each body (every visible body) in those configurations
+    If gMode = MODE_OLD_CFGBODIES Then
+        gCfgScope = CFGSCOPE_ALL
+        Set runCfgs = gSelItems
+        Set gSelItems = Nothing
+    End If
+    If gBatchModelMode = MODE_OLD_CFGBODIES Then
+        gBatchModelMode = MODE_BODIES
+        gCfgScope = CFGSCOPE_ALL
+    End If
+    If gBatchModelMode <> MODE_BODIES Then gBatchModelMode = MODE_CONFIGS
+    If gCfgScope <> CFGSCOPE_ALL Then gCfgScope = CFGSCOPE_ACTIVE
     gMode = NormalizeMode(gMode)
     mLog = "time,source,config,body,sheet,format,output,status,errors,warnings" & vbCrLf
     mOk = 0: mFail = 0: mSkip = 0: mStep = 0
@@ -821,14 +935,20 @@ Public Sub RunExport(m As SldWorks.ModelDoc2)
         RunBatch
     ElseIf m.GetType = swDocumentTypes_e.swDocDRAWING Then
         ExportDrawing m, gSelItems
-    ElseIf gMode = MODE_COMPONENTS Then
-        ExportComponents m, gSelItems
     ElseIf gMode = MODE_DISPSTATES Then
-        ExportDisplayStates m, gSelItems
-    ElseIf gMode = MODE_BODIES And m.GetType = swDocumentTypes_e.swDocASSEMBLY Then
-        ExportAssemblyBodies m, gSelItems               ' assembly: the ticked visible bodies
+        ExportDisplayStates m, gSelItems                ' ticked states x scope configurations
+    ElseIf gMode = MODE_CONFIGS Then
+        ExportModel m, MODE_CONFIGS, gSelItems, Nothing ' ticked rows = configurations in scope
     Else
-        ExportModel m, gMode, gSelItems
+        If runCfgs Is Nothing Then Set runCfgs = ScopeConfigs(m, gCfgScope, gCfgFilter, gCfgFilterCase)
+        If runCfgs.Count = 0 Then
+            AddLog DocKey(m), "", "", "", "", "", "SKIPPED: no configuration matches the Config filter", 0, 0
+            mSkip = mSkip + 1
+        ElseIf m.GetType = swDocumentTypes_e.swDocASSEMBLY Then
+            ExportAssemblyRun m, gMode, gSelItems, runCfgs  ' Each part / Each body x scope configurations
+        Else
+            ExportModel m, MODE_BODIES, runCfgs, gSelItems  ' part Each body x scope configurations
+        End If
     End If
     GoTo Done
 Fail:
@@ -842,7 +962,9 @@ Done:
     Set mBodyFilter = Nothing
     mFilterStrict = False
     mDispState = ""
-    mDsOneCfg = False
+    mRunCfg = ""
+    mMultiCfg = False
+    mCfgLocked = False
     swApp.SetUserPreferenceToggle swUserPreferenceToggle_e.swSTLBinaryFormat, oldBin
     swApp.SetUserPreferenceToggle swUserPreferenceToggle_e.swSTLComponentsIntoOneFile, oldOneFile
     swApp.SetUserPreferenceIntegerValue swUserPreferenceIntegerValue_e.swExportStlUnits, oldUnits
@@ -870,6 +992,7 @@ Done:
             If Not WriteText(logFile, mLog) Then logFile = ""
         End If
     End If
+    If gDryRun And mPlanned.Count > 0 Then dryFile = ShowDryRunList()
     SetStatus ""
 
     msg = IIf(gDryRun, "DRY RUN - nothing was written." & vbCrLf & vbCrLf, "") & _
@@ -877,6 +1000,18 @@ Done:
           mSkip & " skipped, " & mFail & " failed in " & _
           Format$(DateDiff("s", t0, Now) / 60, "0.00") & " min." & _
           IIf(gCancel, vbCrLf & "Cancelled by user.", "")
+    If gDryRun And mPlanned.Count > 0 Then
+        msg = msg & vbCrLf & vbCrLf & "Planned files"
+        If dryFile <> "" Then msg = msg & " (full list opened in Notepad: " & dryFile & ")"
+        msg = msg & ":"
+        For i = 1 To mPlanned.Count
+            If i > 3 Then
+                msg = msg & vbCrLf & "... and " & (mPlanned.Count - 3) & " more"
+                Exit For
+            End If
+            msg = msg & vbCrLf & CStr(mPlanned(i))
+        Next i
+    End If
     If logFile <> "" Then
         msg = msg & vbCrLf & vbCrLf & "Log: " & logFile
     ElseIf gWriteLog Then
@@ -884,6 +1019,26 @@ Done:
     End If
     MsgBox msg, IIf(mFail = 0, vbInformation, vbExclamation), "SWExporter"
 End Sub
+
+' Dry run: every planned (configuration-qualified) path into a text file in %TEMP% - not in the
+' output folder, so the dry run still writes nothing there - and opens it in Notepad.
+' Returns the file name ("" if it could not be written).
+Private Function ShowDryRunList() As String
+    Dim p As String, s As String, i As Long
+    On Error Resume Next
+    p = Environ$("TEMP")
+    If p = "" Then p = MacroFolder()
+    If p = "" Then Exit Function
+    p = p & "\SWExporter_dryrun_" & mRunStamp & ".txt"
+    s = "SWExporter dry run " & Format$(Now, "yyyy-mm-dd hh:nn:ss") & " - nothing was written." & vbCrLf & _
+        mPlanned.Count & " file(s) would be written:" & vbCrLf & vbCrLf
+    For i = 1 To mPlanned.Count
+        s = s & CStr(mPlanned(i)) & vbCrLf
+    Next i
+    If Not WriteText(p, s) Then Exit Function
+    Shell "notepad.exe """ & p & """", vbNormalFocus
+    ShowDryRunList = p
+End Function
 
 '---------------------------- batch --------------------------------------------
 Private Sub RunBatch()
@@ -900,7 +1055,7 @@ End Sub
 Private Sub BatchOne(ByVal path As String)
     Dim m As SldWorks.ModelDoc2, drw As SldWorks.DrawingDoc
     Dim wasOpen As Boolean, t As Long, e As Long, w As Long, bm As Long, k As Long
-    Dim v As Variant, items As Collection, doneKey As String
+    Dim v As Variant, items As Collection, doneKey As String, act As String
 
     Select Case LCase$(Mid$(path, InStrRev(path, ".") + 1))
         Case "sldprt": t = swDocumentTypes_e.swDocPART
@@ -936,32 +1091,21 @@ Private Sub BatchOne(ByVal path As String)
     ElseIf t = swDocumentTypes_e.swDocASSEMBLY Then
         ExportAssemblyParts m                     ' every part inside, split per "Parts in batch"
     Else
+        ' part: "Parts in batch" (whole / each body) x Configurations (active / all matching Config filter)
         bm = gBatchModelMode
-        Select Case bm
-            Case MODE_BODIES: doneKey = path & "|" & m.ConfigurationManager.ActiveConfiguration.Name & "|B"
-            Case MODE_CFGBODIES: doneKey = path & "|*|CB"
-            Case Else: doneKey = path & "|*|C"
-        End Select
+        act = m.ConfigurationManager.ActiveConfiguration.Name
+        doneKey = path & "|" & IIf(gCfgScope = CFGSCOPE_ALL, "*", act) & "|" & IIf(bm = MODE_BODIES, "B", "C")
         If mDone.Exists(doneKey) Then
             AddLog path, "", "", "", "", "", "SKIPPED: already exported in this run", 0, 0
             mSkip = mSkip + 1
         Else
             mDone.Add doneKey, True
-            If bm = MODE_BODIES Then
-                ExportModel m, MODE_BODIES, Nothing
+            Set items = ScopeConfigs(m, gCfgScope, gCfgFilter, gCfgFilterCase)
+            If items.Count = 0 Then
+                AddLog path, "", "", "", "", "", "SKIPPED: no configuration matches the filter", 0, 0
+                mSkip = mSkip + 1
             Else
-                v = m.GetConfigurationNames
-                If IsArray(v) Then
-                    For k = LBound(v) To UBound(v)
-                        If MatchesFilter(CStr(v(k)), gCfgFilter, gCfgFilterCase) Then items.Add CStr(v(k))
-                    Next k
-                End If
-                If items.Count = 0 Then
-                    AddLog path, "", "", "", "", "", "SKIPPED: no configuration matches the filter", 0, 0
-                    mSkip = mSkip + 1
-                Else
-                    ExportModel m, bm, items
-                End If
+                ExportModel m, bm, items, Nothing
             End If
         End If
     End If
@@ -975,7 +1119,10 @@ EH:
     Resume Cleanup
 End Sub
 
-' Batch: every part in the assembly (all levels), once per run, split per "Parts in batch".
+' Batch: every part in the assembly (all levels), once per run, split per "Parts in batch"
+' (whole / each body) x Configurations: Active = the configuration the assembly uses,
+' All = every configuration of the part matching the Config filter. The assembly itself stays
+' in its active configuration.
 Private Sub ExportAssemblyParts(asm As SldWorks.ModelDoc2)
     Dim d As Object, k As Variant, p As String, cfg As String, doneKey As String
     Dim spec As String, md As Long, n As Long
@@ -989,14 +1136,9 @@ Private Sub ExportAssemblyParts(asm As SldWorks.ModelDoc2)
         If gCancel Then Exit For
         p = PathOfKey(CStr(k))
         cfg = CfgOfKey(CStr(k))
-        Select Case gBatchModelMode
-            Case MODE_BODIES                       ' bodies of the configuration the assembly uses
-                doneKey = p & "|" & cfg & "|B": spec = cfg: md = MODE_CFGBODIES
-            Case MODE_CFGBODIES
-                doneKey = p & "|*|CB": spec = "*": md = MODE_CFGBODIES
-            Case Else
-                doneKey = p & "|*|C": spec = "*": md = MODE_CONFIGS
-        End Select
+        If gCfgScope = CFGSCOPE_ALL Then spec = "*" Else spec = cfg
+        If gBatchModelMode = MODE_BODIES Then md = MODE_BODIES Else md = MODE_CONFIGS
+        doneKey = p & "|" & spec & "|" & IIf(md = MODE_BODIES, "B", "C")
         If Not mDone.Exists(doneKey) Then
             mDone.Add doneKey, True
             n = n + 1
@@ -1007,8 +1149,57 @@ Private Sub ExportAssemblyParts(asm As SldWorks.ModelDoc2)
     Next k
 End Sub
 
-' Each part (assembly): every ticked part, whole, in the configuration the assembly uses.
-' Bodies hidden in the assembly (or its display state) are left out of each part.
+' Assembly Each part / Each body x the scope configurations: activates each assembly
+' configuration in turn (mRunCfg = that configuration) and exports the ticked rows found in it.
+' Each configuration is a complete run of its own (rows shown in two configurations are
+' exported in both, with the assembly configuration in the name / folder when there are several).
+' The original configuration and the selection are restored afterwards, also after an error or Cancel.
+Private Sub ExportAssemblyRun(asm As SldWorks.ModelDoc2, ByVal md As Long, ByVal sel As Collection, _
+                              ByVal cfgs As Collection)
+    Dim origCfg As String, selObjs As Collection, i As Long, cfgName As String
+    If sel Is Nothing Then Set sel = New Collection
+    origCfg = asm.ConfigurationManager.ActiveConfiguration.Name
+    Set selObjs = SaveSelection(asm)
+    mCfgLocked = True
+    mMultiCfg = (cfgs.Count > 1)
+    On Error GoTo EH
+    For i = 1 To cfgs.Count
+        If gCancel Then Exit For
+        cfgName = CStr(cfgs(i))
+        If asm.ConfigurationManager.ActiveConfiguration.Name <> cfgName Then
+            If Not asm.ShowConfiguration2(cfgName) Then
+                AddLog DocKey(asm), cfgName, "", "", "", "", "FAILED: could not activate configuration", 0, 0
+                mFail = mFail + 1
+                GoTo NextCfg
+            End If
+            asm.GraphicsRedraw2
+        End If
+        mRunCfg = cfgName
+        If md = MODE_COMPONENTS Then
+            ExportComponents asm, sel
+        Else
+            ExportAssemblyBodies asm, sel
+        End If
+NextCfg:
+        DoEvents
+    Next i
+Cleanup:
+    On Error Resume Next
+    mCfgLocked = False
+    mRunCfg = ""
+    mMultiCfg = False
+    If asm.ConfigurationManager.ActiveConfiguration.Name <> origCfg Then asm.ShowConfiguration2 origCfg
+    RestoreSelection asm, selObjs
+    asm.GraphicsRedraw2
+    Exit Sub
+EH:
+    AddLog DocKey(asm), cfgName, "", "", "", "", "ERROR: " & Err.Description, 0, 0
+    mFail = mFail + 1
+    Resume Cleanup
+End Sub
+
+' Each part (assembly, active configuration): every ticked part, whole, in the configuration
+' the assembly uses. Bodies hidden in the assembly (or its display state) are left out of each part.
 Private Sub ExportComponents(asm As SldWorks.ModelDoc2, ByVal sel As Collection)
     Dim d As Object, k As Variant, n As Long
     Dim vmap As Object, vcomps As Object, filt As Collection
@@ -1030,12 +1221,12 @@ Private Sub ExportComponents(asm As SldWorks.ModelDoc2, ByVal sel As Collection)
         DoEvents
     Next k
     If n = 0 Then
-        AddLog DocKey(asm), "", "", "", "", "", "SKIPPED: none of the ticked parts were found", 0, 0
+        AddLog DocKey(asm), mRunCfg, "", "", "", "", "SKIPPED: none of the ticked parts were found", 0, 0
         mSkip = mSkip + 1
     End If
 End Sub
 
-' Each body (assembly). sel holds "path|config" & vbTab & body name.
+' Each body (assembly, active configuration). sel holds "path|config" & vbTab & body name.
 Private Sub ExportAssemblyBodies(asm As SldWorks.ModelDoc2, ByVal sel As Collection)
     Dim map As Object, comps As Object, k As Variant, filt As Collection
     Dim i As Long, n As Long, s As String, pfx As String
@@ -1054,19 +1245,20 @@ Private Sub ExportAssemblyBodies(asm As SldWorks.ModelDoc2, ByVal sel As Collect
             n = n + 1
             SetStatus "Bodies of part " & n & ": " & PartKeyDisplay(CStr(k))
             mFilterStrict = True
-            ExportAsmPart asm, comps(k), CfgOfKey(CStr(k)), MODE_CFGBODIES, filt
+            ExportAsmPart asm, comps(k), CfgOfKey(CStr(k)), MODE_BODIES, filt
         End If
         DoEvents
     Next k
     mFilterStrict = False
     If n = 0 Then
-        AddLog DocKey(asm), "", "", "", "", "", "SKIPPED: none of the ticked bodies were found", 0, 0
+        AddLog DocKey(asm), mRunCfg, "", "", "", "", "SKIPPED: none of the ticked bodies were found", 0, 0
         mSkip = mSkip + 1
     End If
 End Sub
 
 '---------------------------- display states -----------------------------------
-' Display states (part or assembly). sel holds the ticked state names; gDsAllCfgs sets the configurations.
+' Display states (part or assembly). sel holds the ticked state names; the shared Configurations
+' scope (gCfgScope + Config filter) sets the configurations.
 ' Each visit = activate the configuration, apply the display state, check it is active,
 ' then export every visible body not already exported for that configuration.
 ' The original configuration, display state and selection are restored afterwards,
@@ -1077,7 +1269,7 @@ Private Sub ExportDisplayStates(m As SldWorks.ModelDoc2, ByVal sel As Collection
     Dim cfgName As String, stName As String, lastCfg As String, lastState As String
 
     Set missing = New Collection
-    Set plan = DisplayStatePlan(m, sel, gDsAllCfgs, gCfgFilter, gCfgFilterCase, missing)
+    Set plan = DisplayStatePlan(m, sel, ScopeConfigs(m, gCfgScope, gCfgFilter, gCfgFilterCase), missing)
     For i = 1 To missing.Count
         pr = Split(CStr(missing(i)), vbTab)
         AddLog DocKey(m), pr(0), "", "", "", "", "SKIPPED: no display state """ & pr(1) & """ in this configuration", 0, 0
@@ -1092,6 +1284,8 @@ Private Sub ExportDisplayStates(m As SldWorks.ModelDoc2, ByVal sel As Collection
     origCfg = m.ConfigurationManager.ActiveConfiguration.Name
     origState = ActiveDisplayState(m)
     Set selObjs = SaveSelection(m)
+    mCfgLocked = True
+    mMultiCfg = (PlanConfigCount(plan) > 1)
 
     On Error GoTo EH
     For i = 1 To plan.Count
@@ -1108,7 +1302,7 @@ Private Sub ExportDisplayStates(m As SldWorks.ModelDoc2, ByVal sel As Collection
         End If
         If ApplyConfigAndState(m, cfgName, stName) Then
             mDispState = stName
-            mDsOneCfg = (pr(2) = "1")
+            mRunCfg = cfgName
             If m.GetType = swDocumentTypes_e.swDocASSEMBLY Then
                 ExportStateAssembly m, stName
             Else
@@ -1121,7 +1315,9 @@ Private Sub ExportDisplayStates(m As SldWorks.ModelDoc2, ByVal sel As Collection
 Cleanup:
     On Error Resume Next
     mDispState = ""
-    mDsOneCfg = False
+    mRunCfg = ""
+    mMultiCfg = False
+    mCfgLocked = False
     mFilterStrict = False
     RestoreCfgState m, lastCfg, lastState
     If m.ConfigurationManager.ActiveConfiguration.Name <> origCfg Then m.ShowConfiguration2 origCfg
@@ -1234,7 +1430,7 @@ Private Sub ExportStateAssembly(asm As SldWorks.ModelDoc2, ByVal stName As Strin
     Dim i As Long, cfg As String
     Set map = VisibleBodyMap(asm, gIncludeSurfaces, comps)
     If map.Count = 0 Then
-        AddLog DocKey(asm), "", "", "", "", "", "SKIPPED: no visible bodies in display state """ & stName & """", 0, 0
+        AddLog DocKey(asm), mRunCfg, "", "", "", "", "SKIPPED: no visible bodies in display state """ & stName & """", 0, 0
         mSkip = mSkip + 1
         Exit Sub
     End If
@@ -1244,11 +1440,13 @@ Private Sub ExportStateAssembly(asm As SldWorks.ModelDoc2, ByVal stName As Strin
         Set filt = New Collection
         cfg = CfgOfKey(CStr(k))
         For i = 1 To c.Count
-            If ClaimBody(PathOfKey(CStr(k)), CStr(k) & vbTab & CStr(c(i)), cfg, CStr(c(i)), stName) Then filt.Add CStr(c(i))
+            If ClaimBody(PathOfKey(CStr(k)), mRunCfg & vbTab & CStr(k) & vbTab & CStr(c(i)), cfg, CStr(c(i)), stName) Then
+                filt.Add CStr(c(i))
+            End If
         Next i
         If filt.Count > 0 Then
             mFilterStrict = True
-            ExportAsmPart asm, comps(k), cfg, MODE_CFGBODIES, filt
+            ExportAsmPart asm, comps(k), cfg, MODE_BODIES, filt
         End If
         DoEvents
     Next k
@@ -1256,6 +1454,7 @@ Private Sub ExportStateAssembly(asm As SldWorks.ModelDoc2, ByVal stName As Strin
 End Sub
 
 ' True the first time a body key is seen in this run; afterwards logs a skipped duplicate.
+' Keys start with the run configuration, so repeats are only skipped within one configuration.
 Private Function ClaimBody(ByVal src As String, ByVal key As String, ByVal cfgName As String, _
                            ByVal bName As String, ByVal stName As String) As Boolean
     If mDsDone.Exists(key) Then
@@ -1271,6 +1470,7 @@ End Function
 ' Exports one part of an assembly from its own part document.
 ' bodyFilter = names of the bodies shown in the assembly (Nothing = every visible body of the part).
 ' cfgSpec = a configuration name, or "*" for all configurations matching the config filter.
+' mode = MODE_CONFIGS (whole part) or MODE_BODIES (each body).
 ' Output folder and {file} in the subfolder name follow the assembly.
 Private Sub ExportAsmPart(asm As SldWorks.ModelDoc2, ByVal comp As Object, ByVal cfgSpec As String, ByVal mode As Long, _
                           Optional ByVal bodyFilter As Collection = Nothing)
@@ -1304,7 +1504,7 @@ Private Sub ExportAsmPart(asm As SldWorks.ModelDoc2, ByVal comp As Object, ByVal
         Set mAnchorDoc = asm
         mCompName = CompShortName(comp)
         Set mBodyFilter = bodyFilter
-        ExportModel pm, mode, cfgs
+        ExportModel pm, mode, cfgs, Nothing
     End If
 Cleanup:
     On Error Resume Next
@@ -1324,23 +1524,28 @@ EH:
 End Sub
 
 '---------------------------- parts / assemblies --------------------------------
-Private Sub ExportModel(m As SldWorks.ModelDoc2, ByVal mode As Long, ByVal sel As Collection)
-    Dim origCfg As String, selObjs As Collection, cfgList As Collection, bodySel As Collection
+' One part or assembly document: what (MODE_CONFIGS = whole model, MODE_BODIES = each body of
+' a part) x cfgs (configuration names; Nothing = the active one). bodySel = body names to export
+' in MODE_BODIES (Nothing = every visible body). Unless a caller owns the run configuration
+' (mCfgLocked), each configuration visited here is the run configuration.
+Private Sub ExportModel(m As SldWorks.ModelDoc2, ByVal what As Long, ByVal cfgs As Collection, _
+                        ByVal bodySel As Collection)
+    Dim origCfg As String, selObjs As Collection, cfgList As Collection
     Dim i As Long, f As Long, cfgName As String
 
     origCfg = m.ConfigurationManager.ActiveConfiguration.Name
     Set selObjs = SaveSelection(m)
-    mModelMode = mode
+    mModelMode = what
 
     Set cfgList = New Collection
-    If mode = MODE_BODIES Or (sel Is Nothing) Then
+    If cfgs Is Nothing Then
         cfgList.Add origCfg
     Else
-        For i = 1 To sel.Count
-            cfgList.Add CStr(sel(i))
+        For i = 1 To cfgs.Count
+            cfgList.Add CStr(cfgs(i))
         Next i
     End If
-    If mode = MODE_BODIES Then Set bodySel = sel       ' Nothing = all bodies
+    If Not mCfgLocked Then mMultiCfg = (cfgList.Count > 1)
 
     On Error GoTo EH
     For i = 1 To cfgList.Count
@@ -1354,25 +1559,28 @@ Private Sub ExportModel(m As SldWorks.ModelDoc2, ByVal mode As Long, ByVal sel A
             End If
             m.GraphicsRedraw2
         End If
-        If mode = MODE_CONFIGS Or m.GetType <> swDocumentTypes_e.swDocPART Then
-            ' whole model per configuration
-            If mode = MODE_CONFIGS And (Not mBodyFilter Is Nothing) And m.GetType = swDocumentTypes_e.swDocPART Then
-                ExportWholeFiltered m, cfgName              ' assembly component: leave out bodies hidden in the assembly
-            Else
-                For f = 0 To gFormatCount - 1
-                    If gFormats(f).Selected And gFormats(f).Kind = "MODEL" Then
-                        SaveOne m, gFormats(f), cfgName, "", ""
-                    End If
-                Next f
-            End If
-        Else
+        If Not mCfgLocked Then mRunCfg = cfgName
+        If what = MODE_BODIES And m.GetType = swDocumentTypes_e.swDocPART Then
             ExportBodies m, cfgName, bodySel
+        ElseIf (Not mBodyFilter Is Nothing) And m.GetType = swDocumentTypes_e.swDocPART Then
+            ExportWholeFiltered m, cfgName                  ' assembly component: leave out bodies hidden in the assembly
+        Else
+            ' whole model in this configuration
+            For f = 0 To gFormatCount - 1
+                If gFormats(f).Selected And gFormats(f).Kind = "MODEL" Then
+                    SaveOne m, gFormats(f), cfgName, "", ""
+                End If
+            Next f
         End If
 NextCfg:
         DoEvents
     Next i
 Cleanup:
     On Error Resume Next
+    If Not mCfgLocked Then
+        mRunCfg = ""
+        mMultiCfg = False
+    End If
     If m.ConfigurationManager.ActiveConfiguration.Name <> origCfg Then m.ShowConfiguration2 origCfg
     RestoreSelection m, selObjs
     m.GraphicsRedraw2
@@ -1385,7 +1593,7 @@ End Sub
 
 Private Sub ExportBodies(m As SldWorks.ModelDoc2, ByVal cfgName As String, ByVal bodySel As Collection)
     Dim vAll As Variant, b As SldWorks.Body2, i As Long, j As Long, f As Long
-    Dim bName As String, needMesh As Boolean, nFound As Long, filt As Collection
+    Dim bName As String, needMesh As Boolean, nFound As Long, filt As Collection, nDone As Long
 
     ' vAll = every visible body (solids + surfaces). All of them are hidden while one
     ' body is exported to a mesh format, so nothing else can leak into the file.
@@ -1424,6 +1632,7 @@ Private Sub ExportBodies(m As SldWorks.ModelDoc2, ByVal cfgName As String, ByVal
         bName = b.Name
         If (gIncludeSurfaces Or b.GetType = swBodyType_e.swSolidBody) And InCollection(bodySel, bName) _
            And InCollection(filt, bName) Then
+            nDone = nDone + 1
             ' 1) mesh / image formats: hide every other body, save, show again
             If needMesh Then
                 For j = LBound(vAll) To UBound(vAll)
@@ -1442,8 +1651,13 @@ Private Sub ExportBodies(m As SldWorks.ModelDoc2, ByVal cfgName As String, ByVal
         End If
     Next i
 
+    If nDone = 0 And Not gCancel Then
+        ' e.g. Each body x All configurations: none of the ticked bodies is visible in this one
+        AddLog DocKey(m), cfgName, "", "", "", "", "SKIPPED: none of the ticked bodies is visible in this configuration", 0, 0
+        mSkip = mSkip + 1
+    End If
     ' 3) WHOLE formats (eDrawings / 3D PDF) once per configuration
-    If Not gCancel Then
+    If Not gCancel And nDone > 0 Then
         For f = 0 To gFormatCount - 1
             If gFormats(f).Selected And gFormats(f).Kind = "MODEL" And gFormats(f).Flag = "WHOLE" Then
                 SaveOne m, gFormats(f), cfgName, "", ""
@@ -1631,6 +1845,8 @@ Private Sub ExportDrawing(m As SldWorks.ModelDoc2, ByVal sheets As Collection)
     Set drw = m
     origSheet = drw.GetCurrentSheet.GetName
     mModelMode = MODE_SHEETS
+    mRunCfg = ""                    ' drawings: no configuration name / folder
+    mMultiCfg = False
     ReDim names(0 To n - 1)
     For i = 1 To n
         names(i - 1) = CStr(sheets(i))
@@ -2125,6 +2341,7 @@ End Function
 Private Function PlanPath(src As SldWorks.ModelDoc2, fmt As ExportFormat, ByVal cfgName As String, _
                           ByVal bName As String, ByVal sheet As String) As String
     Dim outDir As String, base As String, ext As String, tmpl As String, p As String, n As Long
+    Dim dropCfg As Boolean, runCfg As String
     outDir = OutputDir(src)
     If outDir = "" Then Exit Function
 
@@ -2137,26 +2354,33 @@ Private Function PlanPath(src As SldWorks.ModelDoc2, fmt As ExportFormat, ByVal 
         End Select
     End If
 
+    runCfg = mRunCfg
+    If runCfg = "" Then runCfg = cfgName
     tmpl = gTemplate
     If tmpl = "" Then
-        If sheet <> "" Then
-            tmpl = "{file}_{sheet}"
-        ElseIf bName <> "" Then
-            tmpl = "{file}_{config}_{body}"
-        Else
-            tmpl = "{file}_{config}"
+        ' automatic name: {file}[_{ds}][_{asmconfig}][_{config}][_{body}] or {file}_{sheet}
+        ' {config} (the exported model's configuration) is left out for drawings and single-config
+        ' models, and for a top-level Each body / Display states run that visits one configuration
+        ' only (unchanged names). A run over several configurations always keeps it.
+        dropCfg = (src.GetType = swDocumentTypes_e.swDocDRAWING) Or (src.GetConfigurationCount <= 1)
+        If Not dropCfg And Not mMultiCfg And mAnchorDoc Is Nothing Then
+            dropCfg = (mModelMode = MODE_BODIES Or mModelMode = MODE_DISPSTATES)
         End If
-        If mDispState <> "" Then tmpl = Replace(tmpl, "{file}", "{file}_{ds}")
-        ' leave the config out for drawings, single-config models, Each body (also in batch)
-        ' and display states exported in one configuration only
-        If src.GetType = swDocumentTypes_e.swDocDRAWING Or src.GetConfigurationCount <= 1 _
-           Or mModelMode = MODE_BODIES Or (mModelMode = MODE_DISPSTATES And mDsOneCfg) Then
-            tmpl = Replace(tmpl, "_{config}", "")
+        tmpl = "{file}"
+        If mDispState <> "" Then tmpl = tmpl & "_{ds}"
+        If sheet <> "" Then
+            tmpl = tmpl & "_{sheet}"
+        Else
+            ' parts of an assembly exported over several assembly configurations: add the assembly's one
+            If mMultiCfg And mCfgLocked And Not mAnchorDoc Is Nothing Then tmpl = tmpl & "_{asmconfig}"
+            If Not dropCfg Then tmpl = tmpl & "_{config}"
+            If bName <> "" Then tmpl = tmpl & "_{body}"
         End If
     End If
     base = tmpl
     base = Replace(base, "{file}", DocName(src))
     base = Replace(base, "{component}", mCompName)
+    base = Replace(base, "{asmconfig}", runCfg)
     base = Replace(base, "{config}", cfgName)
     base = Replace(base, "{body}", bName)
     base = Replace(base, "{sheet}", sheet)
@@ -2206,6 +2430,10 @@ End Function
 
 ' Output folder. While exporting the parts of an assembly, it follows the assembly
 ' (next to the assembly, or a subfolder named after it).
+' Then, below that <output> folder (the log stays in <output>):
+'   Folder per configuration ON  -> \<run configuration>   (any model mode)
+'   Folder per display state ON  -> \<display state>       (Display states)
+'   both ON -> <output>\<configuration>\<display state>\
 Private Function OutputDir(src As SldWorks.ModelDoc2) As String
     Dim anchor As SldWorks.ModelDoc2, p As String, base As String, subName As String, d As String
     If mAnchorDoc Is Nothing Then Set anchor = src Else Set anchor = mAnchorDoc
@@ -2232,11 +2460,9 @@ Private Function OutputDir(src As SldWorks.ModelDoc2) As String
         Case Else
             d = base
     End Select
-    If gDsFolders And mDispState <> "" Then
-        ' Display states with "Folder per display state": <output>\<state>\ (the log stays in <output>)
-        If mFirstOutDir = "" Then mFirstOutDir = d
-        d = d & "\" & DsFolderName(mDispState)
-    End If
+    If mFirstOutDir = "" Then mFirstOutDir = d          ' the log goes in <output>, never in a sub-folder
+    If gCfgFolders And mRunCfg <> "" Then d = SubDir(d, SafeFolderName(mRunCfg, "Configuration"))
+    If gDsFolders And mDispState <> "" Then d = SubDir(d, DsFolderName(mDispState))
     If Not gDryRun Then
         If Not EnsureFolder(d) Then
             AddLog DocKey(src), "", "", "", "", d, "FAILED: could not create output folder", 0, 0
@@ -2288,9 +2514,20 @@ Private Function GetRevision(m As SldWorks.ModelDoc2, ByVal cfgName As String) A
     Next nm
 End Function
 
-' Folder name for a display state: drops < > : " / \ | ? * and control characters,
-' trailing dots and spaces (Windows can't keep those) and leading spaces.
+' parent & "\" & child, without doubling the backslash (e.g. a custom output folder "D:\").
+Private Function SubDir(ByVal parent As String, ByVal child As String) As String
+    If Right$(parent, 1) = "\" Then SubDir = parent & child Else SubDir = parent & "\" & child
+End Function
+
+' Folder name for a display state (see SafeFolderName).
 Public Function DsFolderName(ByVal s As String) As String
+    DsFolderName = SafeFolderName(s, "Display state")
+End Function
+
+' Folder name for a configuration or display state: drops < > : " / \ | ? * and control
+' characters, trailing dots and spaces (Windows can't keep those) and leading spaces.
+' fallback is used when nothing is left.
+Public Function SafeFolderName(ByVal s As String, ByVal fallback As String) As String
     Dim bad As Variant, k As Long
     bad = Array("<", ">", ":", """", "/", "\", "|", "?", "*")
     For k = LBound(bad) To UBound(bad)
@@ -2311,13 +2548,13 @@ Public Function DsFolderName(ByVal s As String) As String
             s = Left$(s, Len(s) - 1)
         Loop
     End If
-    If s = "" Then s = "Display state"
+    If s = "" Then s = fallback
     Select Case UCase$(s)       ' reserved device names
         Case "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9", _
              "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9"
             s = s & "_"
     End Select
-    DsFolderName = s
+    SafeFolderName = s
 End Function
 
 ' Characters Windows doesn't allow in file names become "_"; leftover separators are tidied.

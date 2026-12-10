@@ -129,3 +129,66 @@ disabled for Each sheet.
   once after `ForceRebuild3 False`, and only then is the index-0 check used as a fallback ("already active").
   A remaining failure logs the return value, any COM error and which state GetDisplayStates lists first.
   Restoring a state at the end always calls ApplyDisplayState too.
+
+
+## Consolidation (Dec 2026)
+
+Owner feedback: the modes overlapped (Each body, Each body x configuration, Whole part, Display states with its own
+configurations drop-down), and with Display states + all configurations neither the list nor the file names / folders
+said which configuration a state came from. The form now asks two independent questions.
+
+- **What** = the Export box (section 1). Part: Each body (default), Whole part, Display states, Batch.
+  Assembly: Whole assembly (default), Each part, Each body, Display states, Batch. Drawing: Each sheet, Batch.
+- **Configurations** = one shared drop-down in section 2: *Active configuration only* (default) or
+  *All configurations (Config filter)*. It applies the same way to Whole, Each part, Each body, Display states and the
+  parts in Batch (not to Each sheet). Config filter (multi-keyword) narrows "All".
+
+### Old -> new mapping
+
+| Old | New |
+|---|---|
+| Each body (0) | Each body (0) + Configurations = Active (unchanged output) |
+| Each body x configuration (2) | Each body (0) + Configurations = All. Id 2 is retired: `NormalizeMode(2)` = 0 and `RunExport` sets `gCfgScope = CFGSCOPE_ALL` (an old caller's `gSelItems` of configuration names becomes the run configurations, every visible body). |
+| Whole part / assembly (1), ticked configurations | Whole (1); the list = the configurations in scope (Active = just the active one, All = matching Config filter) |
+| Each part (5), active configuration only | Each part (5) x Configurations (assembly configurations) |
+| Assembly Each body (0), active configuration only | Each body (0) x Configurations (assembly configurations) |
+| Display states (8) + private `cboDsScope` / `gDsAllCfgs` | Display states (8) + the shared Configurations scope (`cboScope` / `gCfgScope`) |
+| Batch "Parts in batch": Whole / Each body / Each body x configuration | Batch "Parts in batch": Whole part / Each body, x Configurations (Active = each file's active configuration, or the one the assembly uses; All = every configuration matching Config filter). Old `gBatchModelMode = 2` maps to Each body + All. |
+| Each sheet (3) | unchanged |
+
+### Viewer
+- The item list has one row per body / part / display state, never one per configuration. With more than one
+  configuration in scope each row ends with `  (configs: A, B)` or `  (all configs)`; the list caption says
+  "... in N configurations:" (its tooltip lists them). Rows are read with `ScanItems()` (activates each configuration,
+  restores configuration + selection); for Each body / Each part the Config filter rescans on Enter (or on Export,
+  which refreshes the list and asks to check the ticks), not on every keystroke. Ticks survive refills (by key).
+- The count label has its own row: "n of m ticked" and, when several configurations are involved,
+  "N runs - Default: 3, Long: 2" (Display states: from `DisplayStatePlan`, plus "k skipped (state not in config)").
+- Dry run writes every planned, configuration-qualified path to `%TEMP%\SWExporter_dryrun_<stamp>.txt`, opens it in
+  Notepad, and shows the first three in the result box.
+
+### File names and folders
+- Automatic name `{file}[_{ds}][_{asmconfig}][_{config}][_{body}]`. Whenever a run visits more than one configuration
+  (`mMultiCfg`) the configuration is in every name, in every mode. Single-configuration runs keep the old names
+  (`{config}` dropped for top-level Each body / Display states, single-config models and drawings; Whole keeps it as before).
+- New token `{asmconfig}` = the run configuration (the open assembly's configuration while exporting its parts; in a part
+  the same as `{config}`). Added automatically for assembly parts when several assembly configurations are visited.
+- New **Folder per configuration** check box (section 4, next to Folder per display state), off by default, saved as
+  `[OPTIONS] ConfigFolders = ON|OFF` in `SWExporter.ini`. Nesting: both on `<output>\<config>\<state>\`, config only
+  `<output>\<config>\`, state only `<output>\<state>\`, both off `<output>\`. Works with one configuration too.
+  Folder names go through `SafeFolderName()`; the log stays in `<output>`.
+- Rule: the configuration stays in the file name even inside a configuration folder (unique when flattened, one rule).
+  Auto-number still prevents any overwrite within a run.
+
+### Decisions
+- Two scope values, not "Active / All / Ticked": a ticked-configurations scope needs a second list the plain-ListBox form
+  can't show cleanly; Config filter already picks any subset (`Default, Long`) and in Whole the list itself is the
+  configuration list.
+- Each configuration is a complete, independent run: display-state duplicates are skipped only within one configuration,
+  so each configuration folder is complete. Assembly modes loop over the assembly configurations (`ExportAssemblyRun`).
+- Code: `CFGSCOPE_ACTIVE/ALL`, `gCfgScope`, `gCfgFolders(Ini)`, `ScopeConfigs`, `FilteredConfigs`, `ScanItems`,
+  `PlanConfigCount`, `SafeFolderName`, `SubDir`, `ShowDryRunList`, `ExportAssemblyRun`; run state `mRunCfg`, `mMultiCfg`,
+  `mCfgLocked`. Removed: `cboDsScope`, `gDsAllCfgs`, the "Each body x configuration" box entry and batch choice.
+- Layout: section 2 = "Configurations & filters"; folder check boxes at the bottom of section 4. Left column ends at
+  y = 518, right at 450; nothing overlaps.
+- Install: `SWExporter.ini` gains `ConfigFolders = OFF` in `[OPTIONS]` (added automatically when missing).

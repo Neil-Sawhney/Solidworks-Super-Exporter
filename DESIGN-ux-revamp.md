@@ -1,5 +1,9 @@
 # SWExporter UX revamp - design
 
+> Sections 1-4 describe the first UX revamp and are kept as history. The current design is
+> **"Consolidation (Dec 2026)"** further down: What (Export box) x Configurations (one shared scope).
+> Mode 2 (Each body x configuration) and the Display-states-only "Configurations" drop-down no longer exist.
+
 ## 1. Mode set (ids kept numeric; nothing is persisted between runs)
 
 | id | constant          | Part label                         | Assembly label                        | Drawing      |
@@ -107,6 +111,59 @@ one configuration). CleanName sanitises as before.
 
 Batch: Display states not offered in Batch (needs per-file picks).
 
+
+## Consolidation (Dec 2026) - supersedes the mode table in section 1
+
+The form now asks two independent questions instead of offering combined modes.
+
+**What** (Export box, ids unchanged): part = Each body (0, still the default), Whole part (1),
+Display states (8), Batch (4); assembly = Whole assembly (1, default), Each part (5), Each body (0),
+Display states (8), Batch (4); drawing = Each sheet (3), Batch (4). Id 2 is retired.
+
+**Configurations** (one shared drop-down, section 2): `CFGSCOPE_ACTIVE` (0, default) or `CFGSCOPE_ALL` (1, every
+configuration matching Config filter, active first). `ScopeConfigs()` turns it into the list of run configurations.
+It applies to Whole (the list = those configurations), Each body, Each part (assembly configurations), Display
+states and the parts in Batch. Not to Each sheet.
+
+Why two values and not "Active / All / Ticked": a "Ticked" scope would need a second configuration list next to the
+item list, which a plain ListBox form cannot show cleanly. Config filter (multi-keyword: `Default, Long` = exactly
+those) already picks any subset, and in Whole the list itself is the configuration list, so unticking rows is the
+"ticked" scope there. Two values keep the control identical in every mode.
+
+**Run configuration.** Every visit has one: the configuration of the exported document (assembly modes: the assembly's
+configuration; batch: each file's / part's). Module state: `mRunCfg`, `mMultiCfg` (more than one visited),
+`mCfgLocked` (an outer loop - `ExportAssemblyRun`, `ExportDisplayStates` - owns them; otherwise `ExportModel` sets them).
+- Each configuration is a complete, independent run. Display-state duplicates are skipped within one run configuration
+  only (dedupe key starts with it), so "Folder per configuration" folders are complete.
+- Automatic name: `{file}[_{ds}][_{asmconfig}][_{config}][_{body}]`. `{config}` is kept whenever `mMultiCfg`; when only one
+  configuration is visited it is dropped exactly where it was dropped before (top-level Each body / Display states,
+  single-config models, drawings), so single-config names are unchanged. `{asmconfig}` (new token = run configuration)
+  is added for parts of an assembly when several assembly configurations are visited.
+- Rule chosen for folders: the configuration stays in the file name even inside a configuration folder (files stay
+  unique when folders are flattened; one rule, no exceptions). Auto-number still guards against any clash.
+- Folders: `<output>[\<run configuration>][\<display state>]` (`gCfgFolders`, `gDsFolders`); `SafeFolderName()` cleans
+  both; the log root (`mFirstOutDir`) is always `<output>`.
+
+**Item list.** One row per thing, never one per configuration. `ScanItems()` reads bodies / parts in each configuration
+in scope (activating them, then restoring configuration + selection) and returns key -> configurations; the form
+appends `(configs: A, B)` / `(all configs)` when more than one configuration is in scope. Display states use
+`ConfigDisplayStates` per configuration (no activation). Keys are unchanged (body name; "path|cfg" & Tab & body;
+"path|cfg"; state name; configuration name), so the export side matches rows by key in each configuration.
+Because scanning activates configurations, Config filter typing does not rescan Each body / Each part on every
+keystroke: Enter (or Export, which refreshes and asks to confirm) does. Refills keep ticks by key (`mPrev`).
+
+**Count label** (own full-width row): "n of m ticked" + "N runs - Cfg1: a, Cfg2: b" when more than one configuration is
+involved (Display states: from `DisplayStatePlan`, plus "k skipped").
+
+**Dry run** lists every planned path: `ShowDryRunList()` writes them to `%TEMP%\SWExporter_dryrun_<stamp>.txt`
+(not into the output folder) and opens Notepad; the result box shows the first three.
+
+**Batch.** "Parts in batch" = Whole part / Each body; Configurations decides active vs all (Config filter). Assemblies in
+a batch stay in their active configuration; "All" there means all configurations of each part, as before.
+
+**Layout.** Section 2 is "Configurations & filters" (Configurations, Config filter, Filter, Tick/Untick, Match case,
+Surface bodies, batch rows). Both folder check boxes sit at the bottom of section 4. The count label moved to its own
+row under All / None. Left column ends at y = 518, right column at 450; buttons below both. Nothing overlaps.
 
 ## Revision 2 (Nov 23)
 Display states list = one row per state name; scope comes from the "Configurations" drop-down in section 2
